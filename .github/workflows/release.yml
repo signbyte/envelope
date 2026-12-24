@@ -10,6 +10,10 @@
 # scan and push the image, so this job first waits for the image to appear (up to 20 minutes).
 # If it never appears, the released commit was never built by ci — publish releases only for
 # commits that reached main or develop through a push.
+#
+# This release runs no tests of its own, so it has nothing to skip: the tests of the commit ran once, in ci.yml
+# (or were proven there by an earlier push run of the same files; see ci.yml's `proven` job), and the image
+# job of ci.yml builds the image on every push to a release branch whether or not the tests were skipped.
 name: release
 
 on:
@@ -22,11 +26,11 @@ permissions:
 
 jobs:
   version-tag:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     env:
       IMAGE: ghcr.io/${{ github.repository }}   # org-agnostic; the image lives under the repo
     steps:
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
