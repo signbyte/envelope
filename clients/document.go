@@ -3,6 +3,7 @@ package clients
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -116,17 +117,85 @@ func (c *Documents) ChainRetention(ctx context.Context, documentID string) (time
 	return out.RetentionUntil.UTC(), out.LiveRows, nil
 }
 
-// SetResultFreeze sets/clears the download freeze on the given document's chain.
-// The envelope is the workflow authority: it freezes the signed result at send
-// (the result opens only at the workflow's terminal transition) and lifts the
-// freeze when the envelope goes terminal. Same service identity + grant scope as
-// the ACL administration. Idempotent.
-func (c *Documents) SetResultFreeze(ctx context.Context, documentID string, frozen bool) error {
-	url := fmt.Sprintf("%s/api/v1/documents/%s/result-freeze", c.baseURL, documentID)
+// CodeInAnotherSigning is the document service's refusal of a hold: the document is
+// out in another signing.
+const CodeInAnotherSigning = "err:document:inAnotherSigning"
 
-	body, err := json.Marshal(map[string]bool{"frozen": frozen})
+// InAnotherSigning is the refusal of a hold: the document is out in another signing.
+// It says which signing has it and since when, so that the caller can find out
+// whether that signing is still going on. Holder is empty when nobody is named, and
+// HeldAt is zero when the service did not say, or said it unreadably.
+//
+// The holder is kept out of the error's own text, which ends up in logs.
+type InAnotherSigning struct {
+	Holder string
+	HeldAt time.Time
+}
+
+func (e *InAnotherSigning) Error() string {
+	return "document: the document is out in another signing"
+}
+
+// HoldForSigning takes the hold on the given document's chain for one signing,
+// named by holder (the envelope id). A chain has one holder at a time: while another
+// signing has it the answer is *InAnotherSigning. With freeze the signed result
+// cannot be downloaded until the hold is released; without it the download stays as
+// it is. The same holder asking again succeeds. Same service identity + grant scope
+// as the ACL administration.
+func (c *Documents) HoldForSigning(ctx context.Context, documentID, holder string, freeze bool) error {
+	url := fmt.Sprintf("%s/api/v1/documents/%s/signing-hold", c.baseURL, documentID)
+
+	err := c.postService(ctx, url, map[string]any{"holder": holder, "freeze": freeze})
+
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
+		return err
+	}
+	var refusal struct {
+		Code   string `json:"code"`
+		Holder string `json:"holder"`
+		HeldAt string `json:"heldAt"`
+	}
+	// A member of the wrong type leaves that member empty, which reads as not said.
+	_ = json.Unmarshal([]byte(httpErr.Body), &refusal)
+	if refusal.Code != CodeInAnotherSigning {
+		return err
+	}
+	heldAt, parseErr := time.Parse(time.RFC3339, refusal.HeldAt)
+	if parseErr != nil {
+		heldAt = time.Time{}
+	}
+
+	return &InAnotherSigning{Holder: refusal.Holder, HeldAt: heldAt}
+}
+
+// ReleaseFromSigning gives up the holder's hold on the document's chain and lifts
+// its download freeze. A chain held by another signing is left as it is, which is a
+// success. A freeze that names no holder is lifted only with unnamed. Idempotent.
+func (c *Documents) ReleaseFromSigning(ctx context.Context, documentID, holder string, unnamed bool) error {
+	url := fmt.Sprintf("%s/api/v1/documents/%s/signing-release", c.baseURL, documentID)
+
+	return c.postService(ctx, url, map[string]any{"holder": holder, "unnamed": unnamed})
+}
+
+// ReleaseLeftOver gives up the hold that a refusal named, in its holder's name, and
+// that hold alone: when its holder has taken the document again since, nothing changes.
+func (c *Documents) ReleaseLeftOver(ctx context.Context, documentID string, hold *InAnotherSigning) error {
+	url := fmt.Sprintf("%s/api/v1/documents/%s/signing-release", c.baseURL, documentID)
+
+	in := map[string]any{"holder": hold.Holder, "unnamed": false}
+	if !hold.HeldAt.IsZero() {
+		in["heldAt"] = hold.HeldAt.Format(time.RFC3339Nano)
+	}
+
+	return c.postService(ctx, url, in)
+}
+
+// postService posts a JSON body with the service's own identity and grant scope.
+func (c *Documents) postService(ctx context.Context, url string, in map[string]any) error {
+	body, err := json.Marshal(in)
 	if err != nil {
-		return fmt.Errorf("document: marshal freeze: %w", err)
+		return fmt.Errorf("document: marshal request: %w", err)
 	}
 	hdr := http.Header{}
 	hdr.Set("Content-Type", "application/json")

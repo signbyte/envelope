@@ -57,6 +57,12 @@ type Configuration struct {
 	AccessAuditScope     string `mapstructure:"access_audit_scope"`
 	AccessAuditOutboxDir string `mapstructure:"access_audit_outbox_dir"`
 
+	// PseudonymKey is the HMAC key that turns an invited person's identity code into
+	// the reference access records name them by. The same key as the other services
+	// that name people, so one person has one reference. Without it the records name
+	// no invited person.
+	PseudonymKey string `mapstructure:"audit_subject_pseudonym_key"`
+
 	// EnvelopeEventsTopic is the broker topic the workflow lifecycle events
 	// (created/sent/signed/completed/declined/cancelled) publish to, for the
 	// notification consumer. Without a broker connection (BROKER_URL on the base
@@ -130,6 +136,8 @@ func (c *Configuration) Bind(_ string, v *viper.Viper) {
 	_ = v.BindEnv("access_audit_audience", "ACCESS_AUDIT_AUDIENCE")
 	_ = v.BindEnv("access_audit_scope", "ACCESS_AUDIT_SCOPE")
 	_ = v.BindEnv("access_audit_outbox_dir", "ACCESS_AUDIT_OUTBOX_DIR")
+	loadSecret(v, "audit_subject_pseudonym_key", "AUDIT_SUBJECT_PSEUDONYM_KEY")
+	_ = v.BindEnv("audit_subject_pseudonym_key", "AUDIT_SUBJECT_PSEUDONYM_KEY")
 
 	// Workflow lifecycle events.
 	v.SetDefault("envelope_events_topic", "envelope.events")
@@ -154,6 +162,11 @@ func (c *Configuration) Bind(_ string, v *viper.Viper) {
 // Validate validates the full configuration tree.
 func (c *Configuration) Validate(valid *validation.Validate) error {
 	if err := refuseEmptyFileSecret("ENVELOPE_STORE_DSN", c.StoreDSN); err != nil {
+		return err
+	}
+	// The key that names invited people in access records. No key at all is allowed
+	// and warned about at start; a key named as a file that gives nothing is not.
+	if err := refuseEmptyFileSecret("AUDIT_SUBJECT_PSEUDONYM_KEY", c.PseudonymKey); err != nil {
 		return err
 	}
 	if err := c.BaseConfiguration.Validate(valid); err != nil {
@@ -200,7 +213,6 @@ func (c *Configuration) GDPRConfig() gdpr.Configuration {
 		Scope:            c.AccessAuditScope,
 		Timeout:          gdpr.DefaultTimeout,
 		OutboxCapacity:   gdpr.DefaultOutboxCapacity,
-		MaxRetries:       gdpr.DefaultMaxRetries,
 		RetryBackoff:     gdpr.DefaultRetryBackoff,
 		BreakerThreshold: gdpr.DefaultBreakerThreshold,
 		BreakerCooldown:  gdpr.DefaultBreakerCooldown,

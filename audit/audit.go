@@ -5,9 +5,9 @@
 //     service. Recipient and signer identities on an envelope are personal data,
 //     so the transitions that process them — create, send, decline — write an
 //     access record naming the people whose data was touched, the lawful basis,
-//     and the purpose. The data subjects are pseudonymous internal identity
-//     references (the owner subject and any slot identity references), never
-//     national identifiers or contact details. Optional: wired only when the
+//     and the purpose. The data subjects are the owner's subject id and, for each
+//     invited person, a keyed pseudonym of their identity code (without a key no
+//     invited person is named), never a code or contact details. Wired only when the
 //     access-audit service is configured.
 //   - NIS2 security telemetry, to the SIEM. One event: the retention sweep, which
 //     is the only thing this service does that ERASES personal data. An erasure
@@ -77,8 +77,9 @@ const resourceEnvelope = "envelope"
 
 // Recorder emits security telemetry, GDPR access records and workflow lifecycle
 // events. sec (NIS2), gdpr (access audit) and pub (lifecycle events) are each
-// optional: a nil channel no-ops.
+// optional: a nil channel no-ops. psn names invited people; nil leaves them out.
 type Recorder struct {
+	psn   *Pseudonymizer
 	sec   *secevents.Emitter
 	gdpr  *gdpr.Client
 	pub   *broker.Publisher
@@ -87,13 +88,14 @@ type Recorder struct {
 }
 
 // New builds a Recorder. sec, gdprClient and pub may be nil (that channel no-ops);
+// with a nil psn the access records name no invited person;
 // log may be nil.
-func New(sec *secevents.Emitter, gdprClient *gdpr.Client, pub *broker.Publisher, topic string, log *zap.Logger) *Recorder {
+func New(sec *secevents.Emitter, gdprClient *gdpr.Client, psn *Pseudonymizer, pub *broker.Publisher, topic string, log *zap.Logger) *Recorder {
 	if log == nil {
 		log = zap.NewNop()
 	}
 
-	return &Recorder{sec: sec, gdpr: gdprClient, pub: pub, topic: topic, log: log}
+	return &Recorder{sec: sec, gdpr: gdprClient, psn: psn, pub: pub, topic: topic, log: log}
 }
 
 // logger returns the request-correlated logger when a request context is present —
@@ -256,7 +258,7 @@ func (r *Recorder) access(ctx *azugo.Context, owner, envelopeID string, op broke
 		return
 	}
 
-	subjects := dataSubjects(owner, slotIdentities)
+	subjects := r.dataSubjects(owner, slotIdentities)
 	if len(subjects) == 0 {
 		return
 	}
@@ -321,12 +323,19 @@ func serviceActor(id string) *broker.Actor {
 	return &broker.Actor{ID: id, Type: "service"}
 }
 
-// dataSubjects returns the deduplicated, non-empty set of pseudonymous identity
-// references an access touched: the owner first, then any slot identity references.
-func dataSubjects(owner string, identities []string) []string {
-	seen := make(map[string]bool, len(identities)+1)
-	out := make([]string, 0, len(identities)+1)
-	for _, s := range append([]string{owner}, identities...) {
+// dataSubjects returns the deduplicated, non-empty set of references an access
+// touched: the owner's subject id first, then the pseudonym of each invited
+// person. A slot's identity reference is a person's code and never leaves here as
+// it is; without a pseudonym key it is left out.
+func (r *Recorder) dataSubjects(owner string, identities []string) []string {
+	subjects := []string{owner}
+	for _, code := range identities {
+		subjects = append(subjects, r.psn.Ref(code))
+	}
+
+	seen := make(map[string]bool, len(subjects))
+	out := make([]string, 0, len(subjects))
+	for _, s := range subjects {
 		if s == "" || seen[s] {
 			continue
 		}

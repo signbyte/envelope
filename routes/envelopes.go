@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -53,31 +54,98 @@ func (r *router) createEnvelope(ctx *azugo.Context) {
 		return
 	}
 
-	// Attach any initial document references (validated on behalf of the user).
-	for _, docID := range req.Documents {
-		if err := r.attachOnBehalf(ctx, created.ID, owner, docID); err != nil {
-			r.mapErr(ctx, err)
+	// The envelope exists from here on. A create is all or nothing to its caller, who
+	// is not told the id of one that fails, so the draft is cancelled.
+	slotIDs, err := r.fillDraft(ctx, created.ID, owner, req)
+	if err != nil {
+		r.cancelFailedCreate(ctx, created.ID, owner)
+		r.mapErr(ctx, err)
 
-			return
-		}
-	}
-
-	// Define any initial slots.
-	slotIDs := make([]string, 0, len(req.Slots))
-	for _, s := range req.Slots {
-		id, err := r.Store().AddSlot(ctx, slotInputToStore(created.ID, owner, s))
-		if err != nil {
-			r.mapErr(ctx, err)
-
-			return
-		}
-		slotIDs = append(slotIDs, id)
+		return
 	}
 
 	r.Audit().Created(ctx, owner, created.ID, slotIdentities(req.Slots))
 
 	ctx.StatusCode(fasthttp.StatusCreated)
 	ctx.JSON(&createEnvelopeResponse{ID: created.ID, Status: created.Status, Version: created.Version, SlotIDs: slotIDs})
+}
+
+// fillDraft puts what a create request names onto the new draft: the document
+// references (validated on behalf of the user), then the signer slots. It returns
+// the slot ids, or the first refusal.
+func (r *router) fillDraft(ctx *azugo.Context, id, owner string, req createEnvelopeRequest) ([]string, error) {
+	for _, docID := range req.Documents {
+		if err := r.attachOnBehalf(ctx, id, owner, docID); err != nil {
+			return nil, err
+		}
+	}
+
+	slotIDs := make([]string, 0, len(req.Slots))
+	for _, s := range req.Slots {
+		slotID, err := r.Store().AddSlot(ctx, slotInputToStore(id, owner, s))
+		if err != nil {
+			return nil, err
+		}
+		slotIDs = append(slotIDs, slotID)
+	}
+
+	return slotIDs, nil
+}
+
+// cancelTimeout bounds the cancelling of a draft whose create failed.
+const cancelTimeout = 10 * time.Second
+
+// cancelFailedCreate cancels the draft a failed create left. Nothing is published:
+// nobody was told the envelope was created, so a cancelled event would tell of a
+// signing that never was. Nothing is released for the documents already on it: this
+// draft was never sent, so it holds none of them. A failure here is only logged,
+// because the caller is owed the error that failed the create; the draft then stays
+// until the retention sweep takes it.
+func (r *router) cancelFailedCreate(ctx *azugo.Context, id, owner string) {
+	// Not the request's own cancellation: the caller may be gone, which can be why
+	// the create failed.
+	cctx, stop := context.WithTimeout(context.WithoutCancel(ctx.Unpooled()), cancelTimeout)
+	defer stop()
+
+	_, docIDs, _, err := r.cancel(cctx, id, owner)
+	if err != nil {
+		ctx.Log().Error("could not cancel the draft of a failed create",
+			zap.String("envelope", id), zap.Error(err))
+
+		return
+	}
+
+	docs := r.Documents()
+	if docs == nil {
+		return
+	}
+
+	if err := settle.Horizon(cctx, docs, r.Store(), id, docIDs); err != nil {
+		ctx.Log().Error("could not record how long the draft of a failed create must be kept — it will not be retired until the repair pass reaches it",
+			zap.String("envelope", id), zap.Error(err))
+	}
+}
+
+// cancel moves the owner's envelope to cancelled (compare-and-set on the current
+// version) and returns the documents it held, which the caller then settles.
+func (r *router) cancel(ctx context.Context, id, owner string) (*store.Transition, []string, string, error) {
+	// Cancel is an owner-only transition; its read stays owner-scoped (no caller serial).
+	view, err := r.Store().GetEnvelope(ctx, id, owner, "")
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	res, err := r.Store().ApplyTransition(ctx, id, owner, "cancelled", view.Envelope.Version)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	docIDs := make([]string, 0, len(view.Documents))
+	for _, d := range view.Documents {
+		docIDs = append(docIDs, d.DocumentID)
+	}
+
+	return res, docIDs, view.Envelope.Status, nil
 }
 
 // listEnvelopes — GET /api/v1/envelopes?limit=&cursor=: the caller's envelopes,
@@ -270,45 +338,63 @@ func (r *router) sendEnvelope(ctx *azugo.Context) {
 		return
 	}
 
+	docs := r.Documents()
+	if docs == nil {
+		r.mapErr(ctx, errNotReady)
+
+		return
+	}
+
+	// Hold every document's chain for this signing BEFORE anything else, and
+	// fail-closed: a document that is out in another envelope refuses the send, and
+	// nobody is given access to it. The hold also freezes the chain's signed result
+	// for the signing window (it opens at the workflow's terminal transition).
+	//
+	// EXCEPT for the freeze on a further-signature round. An envelope that already
+	// carries a signed slot has been through a round: its container holds complete
+	// signatures and is already downloadable, so freezing it again would take a
+	// released result back from the people who had it — punishing them for someone
+	// else adding a signature. The predicate is exact rather than convenient: the
+	// freeze exists to stop a HALF-signed result being downloaded, it is applied once
+	// per send rather than re-evaluated per signature, and a first round has no signed
+	// slot, so nothing about the half-signed case is weakened. What an N+1th signature
+	// cannot do is invalidate the N that are already there.
+	started := now()
+	held, err := r.holdDocuments(ctx, docs, id, view, !hasSignedSlot(view))
+
 	// Grant each invited participant standing access (read + co-sign) to each
 	// attached document's chain BEFORE the transition, so a sent envelope always
 	// has its ACL populated and a co-signer can read + sign the shared document.
 	// The envelope is the sharing authority — a documents:grant service call.
-	if err := r.grantParticipantAccess(ctx, view); err != nil {
-		r.mapErr(ctx, err)
-
-		return
+	if err == nil {
+		err = r.grantParticipantAccess(ctx, view)
 	}
 
-	// Freeze the chains' signed result for the signing window (it opens at the
-	// workflow's terminal transition). BEFORE the transition and fail-closed: a
-	// send whose freeze cannot be recorded does not go out (the grants above are
-	// idempotent, so a retry is safe).
-	//
-	// EXCEPT on a further-signature round. An envelope that already carries a signed
-	// slot has been through a round: its container holds complete signatures and is
-	// already downloadable, so freezing it again would take a released result back
-	// from the people who had it — punishing them for someone else adding a
-	// signature. The predicate is exact rather than convenient: the freeze exists to
-	// stop a HALF-signed result being downloaded, it is applied once per send rather
-	// than re-evaluated per signature, and a first round has no signed slot, so
-	// nothing about the half-signed case is weakened. What an N+1th signature cannot
-	// do is invalidate the N that are already there.
-	if !hasSignedSlot(view) {
-		for _, d := range view.Documents {
-			if err := r.Documents().SetResultFreeze(ctx, d.DocumentID, true); err != nil {
-				r.mapErr(ctx, err)
-
-				return
-			}
-		}
+	// A send that took this long may have lost its first hold to another envelope as left
+	// over (see draftHoldTTL), so it does not go out.
+	if err == nil && now().Sub(started) > sendLimit {
+		err = errSendTooSlow
 	}
 
-	res, err := r.Store().ApplyTransition(ctx, id, owner, "sent", view.Envelope.Version)
+	var res *store.Transition
+	if err == nil {
+		res, err = r.Store().ApplyTransition(ctx, id, owner, "sent", view.Envelope.Version)
+	}
 	if err != nil {
+		r.releaseUnlessOpen(ctx, docs, id, held)
 		r.mapErr(ctx, err)
 
 		return
+	}
+
+	// Another request that failed to send this same envelope gives its holds back under
+	// the same name, and may have done so before the transition. The holds are asked for
+	// once more now that the envelope is out: nothing changes where they still stand.
+	cctx, stop := context.WithTimeout(context.WithoutCancel(ctx.Unpooled()), cancelTimeout)
+	defer stop()
+	if _, err := settle.TakeBack(cctx, docs, r.Store(), ctx.Log(), id, held); err != nil {
+		ctx.Log().Error("a sent envelope may not hold all of its documents",
+			zap.String("envelope", id), zap.Error(err))
 	}
 
 	r.Audit().Sent(ctx, owner, id, viewSlotIdentities(view))
@@ -326,27 +412,17 @@ func (r *router) cancelEnvelope(ctx *azugo.Context) {
 	id := ctx.Params.String("id")
 	owner := ctx.User().ID()
 
-	// Cancel is an owner-only transition; its read stays owner-scoped (no caller serial).
-	view, err := r.Store().GetEnvelope(ctx, id, owner, "")
+	res, docIDs, was, err := r.cancel(ctx, id, owner)
 	if err != nil {
 		r.mapErr(ctx, err)
 
 		return
 	}
 
-	res, err := r.Store().ApplyTransition(ctx, id, owner, "cancelled", view.Envelope.Version)
-	if err != nil {
-		r.mapErr(ctx, err)
-
-		return
-	}
-
-	// Terminal — lift the download freeze on the envelope's chains.
-	docIDs := make([]string, 0, len(view.Documents))
-	for _, d := range view.Documents {
-		docIDs = append(docIDs, d.DocumentID)
-	}
-	r.settleTerminal(ctx, id, docIDs)
+	// Terminal — release the envelope's hold on its chains. A freeze that names no
+	// holder is this envelope's to lift only if it was out when it was cancelled: a
+	// draft never was, and such a freeze on its document is another signing's.
+	r.settleTerminal(ctx, id, docIDs, settle.Open(was))
 
 	r.Audit().Cancelled(ctx, owner, id)
 
@@ -482,10 +558,10 @@ func (r *router) slotSigned(ctx *azugo.Context) {
 		return
 	}
 
-	// The last signature rolls the envelope to completed — terminal, so lift
-	// the download freeze: the signed result opens to the parties.
+	// The last signature rolls the envelope to completed — terminal, so release
+	// the hold: the signed result opens to the parties.
 	if res.EnvelopeStatus == "completed" {
-		r.settleTerminal(ctx, ctx.Params.String("id"), res.DocIDs)
+		r.settleTerminal(ctx, ctx.Params.String("id"), res.DocIDs, true)
 	}
 
 	r.Audit().SlotSigned(ctx, ctx.User().ID(), ctx.Params.String("id"), ctx.Params.String("slot"), req.SignatureID, res.EnvelopeStatus)
@@ -500,6 +576,10 @@ func (r *router) declineSlot(ctx *azugo.Context) {
 		return
 	}
 
+	// Where the envelope stood before the decline: it says afterwards whether the
+	// envelope was ever out. Unknown reads as never, which leaves more held.
+	before, beforeErr := r.Store().EnvelopeState(ctx, ctx.Params.String("id"))
+
 	res, err := r.Store().DeclineSlot(ctx, ctx.Params.String("id"), ctx.Params.String("slot"), ctx.User().ID(), callerSerial(ctx))
 	if err != nil {
 		r.mapErr(ctx, err)
@@ -507,10 +587,11 @@ func (r *router) declineSlot(ctx *azugo.Context) {
 		return
 	}
 
-	// A decline drives the envelope terminal — lift the download freeze.
-	switch res.EnvelopeStatus {
-	case "declined", "cancelled", "completed", "expired":
-		r.settleTerminal(ctx, ctx.Params.String("id"), res.DocIDs)
+	// A decline drives the envelope terminal — release the hold.
+	if settle.Finished(res.EnvelopeStatus) {
+		wasOut := beforeErr == nil &&
+			(settle.Open(before.Status) || before.Status == "completed" || before.Status == "expired")
+		r.settleTerminal(ctx, ctx.Params.String("id"), res.DocIDs, wasOut)
 	}
 
 	r.Audit().Declined(ctx, ctx.User().ID(), ctx.Params.String("id"), ctx.Params.String("slot"))
@@ -594,28 +675,161 @@ func (r *router) grantParticipantAccess(ctx *azugo.Context, view *store.Envelope
 	return nil
 }
 
-// settleTerminal closes an envelope out against its documents: it clears the
-// download freeze on each chain, and records how long those documents remain
-// downloadable so the retention sweep knows how long this envelope must stay.
+// settleTerminal closes an envelope out against its documents: it releases its
+// hold on each chain, which lifts the download freeze, and records how long those
+// documents remain downloadable so the retention sweep knows how long this envelope
+// must stay.
 //
 // Best-effort BY DESIGN: the transition is already committed. A failed settle leaves
-// the chain locked-but-visible (never silently open) and the envelope unjudgeable by
+// the chain held (never silently open) and the envelope unjudgeable by
 // the sweep, which then waits rather than guessing — and the background repair picks
 // it up on a later pass, so nothing is stranded permanently.
 //
 // The work itself lives in the settle package, because the envelope can also reach a
 // terminal state with no request behind it at all — its own deadline passing — and
 // what a workflow owes its documents at the end must not depend on which of the two
-// got there first.
-func (r *router) settleTerminal(ctx *azugo.Context, envelopeID string, docIDs []string) {
+// got there first. unnamed is as in settle.Release.
+func (r *router) settleTerminal(ctx *azugo.Context, envelopeID string, docIDs []string, unnamed bool) {
 	docs := r.Documents()
 	if docs == nil {
 		return
 	}
 
-	if err := settle.Terminal(ctx, docs, r.Store(), ctx.Log(), envelopeID, docIDs); err != nil {
-		ctx.Log().Error("could not record how long this envelope must be kept — it will not be retired until the repair pass reaches it",
+	if err := settle.Terminal(ctx, docs, r.Store(), ctx.Log(), envelopeID, docIDs, unnamed); err != nil {
+		ctx.Log().Error("could not settle the envelope against its documents — it will not be retired until the repair pass does",
 			zap.String("envelope", envelopeID), zap.Error(err))
+	}
+}
+
+// draftHoldTTL is how long the hold of an envelope that still reads as a draft is
+// taken to belong to a send under way: a send takes the hold first and marks the
+// envelope sent after. A send is over in seconds, so ten minutes leaves a slow one
+// its hold and still lets a document that was left held be sent the same day.
+const draftHoldTTL = 10 * time.Minute
+
+// sendLimit is how long a send may take from its first hold to going out. Half of
+// draftHoldTTL, so that a hold another envelope may take over never belongs to a send
+// that can still go out.
+const sendLimit = draftHoldTTL / 2
+
+// errSendTooSlow stops a send that took longer than sendLimit.
+var errSendTooSlow = errors.New("envelope: the send took too long")
+
+// now is the clock the age of a hold is measured with.
+var now = time.Now
+
+// holdDocuments takes the hold on every document of the envelope, under the
+// envelope's id. It returns the documents to give back should the send not happen,
+// also when it fails: those it holds, and those it got no clear answer about, which
+// may be held. A refused document is not among them, nor one that is not there.
+func (r *router) holdDocuments(ctx *azugo.Context, docs *clients.Documents, envelopeID string, view *store.EnvelopeView, freeze bool) ([]string, error) {
+	held := make([]string, 0, len(view.Documents))
+	for _, d := range view.Documents {
+		mayBeHeld, err := r.holdDocument(ctx, docs, envelopeID, d.DocumentID, freeze)
+		if mayBeHeld {
+			held = append(held, d.DocumentID)
+		}
+		if err != nil {
+			return held, err
+		}
+	}
+
+	return held, nil
+}
+
+// holdDocument takes the hold on one document. When another envelope has it, and
+// that envelope is no longer signing, the hold was left behind: it is released in
+// that envelope's name and asked for once more, and the second answer stands.
+//
+// mayBeHeld reports whether this envelope holds the document now, or might.
+func (r *router) holdDocument(ctx *azugo.Context, docs *clients.Documents, envelopeID, documentID string, freeze bool) (mayBeHeld bool, err error) {
+	err = docs.HoldForSigning(ctx, documentID, envelopeID, freeze)
+
+	var other *clients.InAnotherSigning
+	if !errors.As(err, &other) {
+		return err == nil || !clients.IsGone(err), err
+	}
+	if other.Holder == "" {
+		return false, err
+	}
+
+	leftOver, stateErr := r.leftOver(ctx, other)
+	if stateErr != nil {
+		return false, stateErr
+	}
+	if !leftOver {
+		return false, err
+	}
+
+	ctx.Log().Warn("releasing a hold that another envelope left behind",
+		zap.String("envelope", envelopeID), zap.String("holder", other.Holder))
+	if err := docs.ReleaseLeftOver(ctx, documentID, other); err != nil {
+		return false, err
+	}
+
+	err = docs.HoldForSigning(ctx, documentID, envelopeID, freeze)
+	if errors.As(err, &other) {
+		return false, err
+	}
+
+	return err == nil || !clients.IsGone(err), err
+}
+
+// leftOver judges a hold by the state of the envelope that has it. An envelope that
+// is out keeps it. A draft keeps it while the hold is young, or of unknown age,
+// because a send may be under way. Any other, and one that no longer exists, has no
+// signing left to protect.
+func (r *router) leftOver(ctx context.Context, hold *clients.InAnotherSigning) (bool, error) {
+	state, err := r.Store().EnvelopeState(ctx, hold.Holder)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return true, nil
+	case err != nil:
+		return false, err
+	case settle.Open(state.Status):
+		return false, nil
+	case state.Status == "draft":
+		return !hold.HeldAt.IsZero() && now().Sub(hold.HeldAt) >= draftHoldTTL, nil
+	default:
+		return true, nil
+	}
+}
+
+// releaseUnlessOpen gives back the holds a send took when the send did not happen.
+// Another request may have sent the same envelope meanwhile, under the same holder
+// id, so the envelope is looked at first: an open one keeps its holds. When that
+// cannot be told the holds stay too, because held is the safe side. It is looked at
+// again after the release, and an envelope that was sent in between gets its holds
+// back. Failures are only logged: the caller is owed the error that stopped the send.
+func (r *router) releaseUnlessOpen(ctx *azugo.Context, docs *clients.Documents, id string, held []string) {
+	if len(held) == 0 {
+		return
+	}
+
+	// Not the request's own cancellation: the caller may be gone.
+	cctx, stop := context.WithTimeout(context.WithoutCancel(ctx.Unpooled()), cancelTimeout)
+	defer stop()
+
+	state, err := r.Store().EnvelopeState(cctx, id)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		// Gone, so nothing will ever release these but this.
+	case err != nil:
+		ctx.Log().Error("could not read the envelope after a send that failed — its documents stay held",
+			zap.String("envelope", id), zap.Error(err))
+
+		return
+	case settle.Open(state.Status):
+		return
+	}
+
+	// Release logs each document it could not give back. A freeze that names no
+	// holder stays: this envelope was never out.
+	_ = settle.Release(cctx, docs, ctx.Log(), id, held, false)
+
+	if _, err := settle.TakeBack(cctx, docs, r.Store(), ctx.Log(), id, held); err != nil {
+		ctx.Log().Error("could not look at the envelope again after releasing its documents",
+			zap.String("envelope", id), zap.Error(err))
 	}
 }
 
@@ -701,7 +915,10 @@ func (r *router) requireScope(ctx *azugo.Context, level string) bool {
 // (owner-filtered — absent-or-not-owned is indistinguishable, no enumeration leak);
 // a stale-version transition is 409; a domain validation failure is 422.
 func (r *router) mapErr(ctx *azugo.Context, err error) {
-	var httpErr *clients.HTTPError
+	var (
+		httpErr   *clients.HTTPError
+		elsewhere *clients.InAnotherSigning
+	)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		ctx.Error(pkerrors.NewProblem("err:envelope:notFound",
@@ -732,11 +949,22 @@ func (r *router) mapErr(ctx *azugo.Context, err error) {
 		ctx.Error(pkerrors.NewProblem("err:envelope:missingHash",
 			pkerrors.WithStatus(fasthttp.StatusBadGateway),
 			pkerrors.WithDetail("could not read the document content hash")))
+	case errors.As(err, &elsewhere):
+		// A document that is out in another signing: our own sentence, so that nothing
+		// about the other signing is passed on.
+		ctx.Error(pkerrors.NewProblem(clients.CodeInAnotherSigning,
+			pkerrors.WithStatus(fasthttp.StatusConflict),
+			pkerrors.WithTitle("This document is already out for signing"),
+			pkerrors.WithDetail("a document of this envelope is out for signing elsewhere; it can be sent when that signing has ended")))
+	case errors.Is(err, errSendTooSlow):
+		ctx.Error(pkerrors.NewProblem("err:upstream:unavailable",
+			pkerrors.WithStatus(fasthttp.StatusServiceUnavailable),
+			pkerrors.WithDetail("the document service answered too slowly; the envelope was not sent and can be sent again")))
 	case errors.As(err, &httpErr):
 		// A document the user does not own returns not-found at the document
 		// service; surface it as not-found here so an unauthorized reference is
 		// indistinguishable from an absent one — a deliberate produce, not a relay.
-		if httpErr.StatusCode == fasthttp.StatusNotFound {
+		if clients.IsGone(err) {
 			ctx.Error(pkerrors.NewProblem("err:document:notFound",
 				pkerrors.WithDetail("document not found")))
 
@@ -745,7 +973,8 @@ func (r *router) mapErr(ctx *azugo.Context, err error) {
 		// Any other downstream failure: relay the terminal problem (preserving its
 		// code, source, and trace id) rather than collapsing it to a bare gateway error.
 		outer := httpErr.StatusCode
-		if outer >= fasthttp.StatusInternalServerError {
+		// A 404 without that code is not an answer about a document: it is a failure.
+		if outer >= fasthttp.StatusInternalServerError || outer == fasthttp.StatusNotFound {
 			outer = fasthttp.StatusBadGateway
 		}
 		down, _ := pkerrors.ParseProblem([]byte(httpErr.Body))

@@ -261,11 +261,27 @@ type SweepResult struct {
 	ExpiredCount    int      `json:"expired_count"`
 	TerminalDeleted int      `json:"terminal_deleted"`
 	DraftsDeleted   int      `json:"drafts_deleted"`
+	// Drafts names the abandoned drafts that were deleted, with the documents each
+	// referred to, so that a hold one of them was left with can be given back.
+	Drafts []SweptDraft `json:"drafts"`
 	// AwaitingHorizon is how many terminal envelopes the sweep could not judge
 	// because their retention horizon was never recorded. It is the one way the
 	// policy silently stops applying to a row, so it is reported rather than left
 	// as an absence nobody notices.
 	AwaitingHorizon int `json:"awaiting_horizon"`
+}
+
+// SweptDraft is an abandoned draft that a sweep deleted.
+type SweptDraft struct {
+	ID        string   `json:"id"`
+	Documents []string `json:"documents"`
+}
+
+// EnvelopeState is where an envelope stands.
+type EnvelopeState struct {
+	ID            string `json:"id"`
+	Status        string `json:"status"`
+	HasSignedSlot bool   `json:"has_signed_slot"`
 }
 
 // UnsettledEnvelope is a terminal envelope whose retention horizon was never
@@ -386,6 +402,10 @@ type Store interface {
 	// the caller drains the set over successive passes. NOT owner-scoped — service
 	// housekeeping. Returns ErrInvalid when limit is negative.
 	ListUnsettledTerminal(ctx context.Context, limit int) ([]UnsettledEnvelope, error)
+	// EnvelopeState says where one envelope stands (envelope.envelope_state). NOT
+	// owner-scoped: the service asks for itself, when it judges a hold on a document
+	// and before it releases one. Returns ErrNotFound when there is no such envelope.
+	EnvelopeState(ctx context.Context, id string) (*EnvelopeState, error)
 	// Ping verifies backend connectivity for readiness checks.
 	Ping(ctx context.Context) error
 	// Close releases backend resources.

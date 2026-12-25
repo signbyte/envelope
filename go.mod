@@ -6,8 +6,8 @@ require (
 	azugo.io/azugo v0.53.2
 	azugo.io/core v0.52.3
 	github.com/gmb-lib/go-authbyte v0.54.0
-	github.com/gmb-lib/go-gdpr-audit v1.4.0
-	github.com/gmb-lib/go-platform-kit v1.16.0
+	github.com/gmb-lib/go-gdpr-audit v1.5.0
+	github.com/gmb-lib/go-platform-kit v1.18.0
 	github.com/gmb-lib/go-sec-events v1.5.0
 	github.com/go-quicktest/qt v1.102.0
 	github.com/jackc/pgx/v5 v5.13.0

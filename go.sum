@@ -33,10 +33,10 @@ github.com/gabriel-vasile/mimetype v1.4.17 h1:asIKbm1+9cHXIqSH3c0TgmSTXocBxqpOAu
 github.com/gabriel-vasile/mimetype v1.4.17/go.mod h1:3oFFwxX8kTklZwzIl2aQEDZT0lKY8xH92ST88bAwba4=
 github.com/gmb-lib/go-authbyte v0.54.0 h1:M4gOg9P+O6z7HMKXRskUdH60PpXpDCDPIUDBRmAZTHc=
 github.com/gmb-lib/go-authbyte v0.54.0/go.mod h1:yVRdtc3v97dy69wPC3Tyn613RK7kK2gn6ajLIlRa3KU=
-github.com/gmb-lib/go-gdpr-audit v1.4.0 h1:DCU9bMKSwD1zU6u5C3e/e8FUkjTdBrbBlBr3IDmQcTA=
-github.com/gmb-lib/go-gdpr-audit v1.4.0/go.mod h1:lOWiB5VfjYlRxHJaWU308xjtuAewR8236tm7M+cyXN4=
-github.com/gmb-lib/go-platform-kit v1.16.0 h1:h8yjvf++Qt+b8EgPFJEJxvF5DE9O46GtNDS18nvDjtA=
-github.com/gmb-lib/go-platform-kit v1.16.0/go.mod h1:9GWCit11O1nLJND0libOnbvo/d+xRBbwiV8YjgkZsdU=
+github.com/gmb-lib/go-gdpr-audit v1.5.0 h1:gzPal5+6yPVSjpTtan5BWkAvF+n0XVqISx4OjjnC8Ho=
+github.com/gmb-lib/go-gdpr-audit v1.5.0/go.mod h1:lOWiB5VfjYlRxHJaWU308xjtuAewR8236tm7M+cyXN4=
+github.com/gmb-lib/go-platform-kit v1.18.0 h1:OlSA69+KTsQQMGmofvpIgYehfqkhL0FO0RQwExoY7bY=
+github.com/gmb-lib/go-platform-kit v1.18.0/go.mod h1:4B8R7xZTYUg5GR0PKeQXdv+mRcA2iMJmtO1cHILFtP4=
 github.com/gmb-lib/go-sec-events v1.5.0 h1:EMIbhBy8kXEFCAP9RmVIWEXXW89z9Sre6MxNgiG6ycA=
 github.com/gmb-lib/go-sec-events v1.5.0/go.mod h1:9SGlvCIZmV7EsYcfIbZe1PqqhD+qylDN45Q/k0Iijfs=
 github.com/go-jose/go-jose/v4 v4.1.9 h1:pKfeQkig1NmgK4hJrZYXLEYURXfoJB61Larw0uIW4gY=

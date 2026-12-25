@@ -10,6 +10,7 @@ package clients
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -46,6 +47,24 @@ type HTTPError struct {
 func (e *HTTPError) Error() string {
 	return fmt.Sprintf("%s: upstream status %d: %s", e.Service, e.StatusCode, e.Body)
 }
+
+// IsGone reports whether the document service said that it no longer knows the
+// document: a 404 with its own code. Any other 404, such as a route that an older
+// service does not have, is a failure to try again.
+func IsGone(err error) bool {
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	var problem struct {
+		Code string `json:"code"`
+	}
+
+	return json.Unmarshal([]byte(httpErr.Body), &problem) == nil && problem.Code == codeDocumentNotFound
+}
+
+// codeDocumentNotFound is the document service's code for a document it does not have.
+const codeDocumentNotFound = "err:document:notFound"
 
 // doJSONOnBehalf issues a request acting on behalf of the end user (token
 // exchange) so the callee owner-filters on the user, and decodes the JSON response

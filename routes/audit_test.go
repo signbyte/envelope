@@ -79,9 +79,22 @@ func (c *captureAudit) hasRecordSubject(sub string) bool {
 	return false
 }
 
+// testPseudonymKey is the key the capturing recorder names invited people with.
+const testPseudonymKey = "a-made-key-for-one-test"
+
 // newCaptureAudit builds a recorder whose access records + lifecycle events are
 // captured, exercising the real go-gdpr-audit client + broker publisher.
 func newCaptureAudit(t testing.TB) (*captureAudit, *audit.Recorder) {
+	t.Helper()
+	psn, err := audit.NewPseudonymizer([]byte(testPseudonymKey))
+	qt.Assert(t, qt.IsNil(err))
+
+	return newCaptureAuditNaming(t, psn)
+}
+
+// newCaptureAuditNaming is newCaptureAudit with the given pseudonymizer, nil for a
+// deployment without a key.
+func newCaptureAuditNaming(t testing.TB, psn *audit.Pseudonymizer) (*captureAudit, *audit.Recorder) {
 	t.Helper()
 	cap := &captureAudit{}
 	gc, err := gdpr.New(gdpr.Configuration{
@@ -93,7 +106,7 @@ func newCaptureAudit(t testing.TB) (*captureAudit, *audit.Recorder) {
 	// The security emitter is nil here: these tests assert the GDPR and lifecycle
 	// channels, and the only security event this service emits comes from the
 	// background sweep, which has its own tests.
-	return cap, audit.New(nil, gc, broker.NewPublisher(cap, "envelope"), "envelope.events", nil)
+	return cap, audit.New(nil, gc, psn, broker.NewPublisher(cap, "envelope"), "envelope.events", nil)
 }
 
 // appWithAudit builds a route test app with a document stub + the capturing recorder.
@@ -152,11 +165,13 @@ func TestAuditRecordsAndEventsLand(t *testing.T) {
 	qt.Assert(t, qt.Equals(signed.EnvelopeStatus, "completed"))
 
 	// GDPR access records landed on the PII transitions (create + send), naming the
-	// owner and the named slot identity.
+	// owner and, by pseudonym, the named slot identity.
 	rt := cap.recordTypes()
 	qt.Assert(t, qt.IsTrue(count(rt, "envelope.access") >= 2))
 	qt.Assert(t, qt.IsTrue(cap.hasRecordSubject("svc:test-client"))) // the owner
-	qt.Assert(t, qt.IsTrue(cap.hasRecordSubject(testIDCodeLV(1))))   // the named signer
+	psn, err := audit.NewPseudonymizer([]byte(testPseudonymKey))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsTrue(cap.hasRecordSubject(psn.Ref(testIDCodeLV(1))))) // the named signer
 
 	// Lifecycle events landed, completed once the last slot signed.
 	et := cap.eventTypes()
