@@ -30,8 +30,9 @@ runs the service or integrates against it.
 - **go-gdpr-audit v1.5.0.** A record of access to personal data is no longer given up while the access audit is away: it
   is sent again after a wait that grows to 5 minutes, without a maximum. One that the access audit refuses as invalid is
   set aside and logged once.
-- **go-platform-kit v1.17.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
+- **go-platform-kit v1.18.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
   sign-in parameters read `[REDACTED]`; their names stay.
+  A request's trace no longer carries the caller's address; the request log keeps it (`source.ip`).
 
 ### Fixed
 
