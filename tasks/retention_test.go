@@ -3,6 +3,7 @@ package tasks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -190,7 +191,7 @@ func TestRunOnceRecordsOneErasureRecordWithTheSweepTotals(t *testing.T) {
 	}}
 	task := NewRetentionTask(RetentionConfig{
 		Store:    s,
-		Audit:    audit.New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, "", zap.New(core)),
+		Audit:    audit.New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, nil, "", zap.New(core)),
 		Batch:    2,
 		Grace:    216 * time.Hour,
 		DraftTTL: 720 * time.Hour,
@@ -214,7 +215,7 @@ func TestRunOnceRecordsNoErasureWhenNothingWasSwept(t *testing.T) {
 	s := &recordingStore{}
 	task := NewRetentionTask(RetentionConfig{
 		Store: s,
-		Audit: audit.New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, "", zap.New(core)),
+		Audit: audit.New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, nil, "", zap.New(core)),
 		Batch: 10,
 	}).(*retentionTask)
 
@@ -231,7 +232,7 @@ func TestRunOnceRecordsNoErasureWhenTheSweepFailed(t *testing.T) {
 	s := &recordingStore{err: errors.New("store unavailable")}
 	task := NewRetentionTask(RetentionConfig{
 		Store: s,
-		Audit: audit.New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, "", zap.New(core)),
+		Audit: audit.New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, nil, "", zap.New(core)),
 		Batch: 10,
 	}).(*retentionTask)
 
@@ -266,26 +267,43 @@ func TestStopWithoutStartIsSafe(t *testing.T) {
 // The repair stage: an envelope the sweep expires must still be able to leave.
 
 // settleDocs is a document service for the repair stage: it answers a fixed
-// retention instant, counts the freezes it was asked to lift, and can be made to
+// retention instant, keeps the documents it was asked to release, and can be made to
 // fail so a test can watch what an unreachable document service does to a row.
 type settleDocs struct {
-	mu       sync.Mutex
-	until    time.Time
-	live     int
-	lifted   []string
-	retErr   error
-	freezErr error
+	mu     sync.Mutex
+	until  time.Time
+	live   int
+	lifted []string
+	retErr error
+	relErr error
+	// unnamed records what each release said, taken what was held again.
+	unnamed []bool
+	taken   []string
+	// onRelease runs once, inside the first release.
+	onRelease func()
 }
 
-func (d *settleDocs) SetResultFreeze(_ context.Context, id string, frozen bool) error {
+func (d *settleDocs) ReleaseFromSigning(_ context.Context, id, _ string, unnamed bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if !frozen {
-		d.lifted = append(d.lifted, id)
+	if d.onRelease != nil {
+		d.onRelease()
+		d.onRelease = nil
 	}
+	d.lifted = append(d.lifted, id)
+	d.unnamed = append(d.unnamed, unnamed)
 
-	return d.freezErr
+	return d.relErr
+}
+
+func (d *settleDocs) HoldForSigning(_ context.Context, id, holder string, freeze bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.taken = append(d.taken, fmt.Sprintf("%s %s %t", id, holder, freeze))
+
+	return nil
 }
 
 func (d *settleDocs) ChainRetention(_ context.Context, _ string) (time.Time, int, error) {
@@ -341,7 +359,7 @@ func TestSweepRetiresAnEnvelopeItExpiredItself(t *testing.T) {
 
 	docs := &settleDocs{until: time.Now().UTC().Add(-90 * 24 * time.Hour), live: 1}
 	task := &retentionTask{cfg: RetentionConfig{
-		Store: m, Documents: docs, Audit: audit.New(nil, nil, nil, "", zap.NewNop()),
+		Store: m, Documents: docs, Audit: audit.New(nil, nil, nil, nil, "", zap.NewNop()),
 		Batch: 10, Grace: time.Hour, DraftTTL: 720 * time.Hour, Logger: zap.NewNop(),
 	}}
 
@@ -358,7 +376,7 @@ func TestSweepRetiresAnEnvelopeItExpiredItself(t *testing.T) {
 	_, err = m.GetEnvelope(ctx, id, "user-a", "")
 	qt.Assert(t, qt.ErrorIs(err, store.ErrNotFound))
 
-	// And the freeze taken at send was lifted on the way out, which is the other
+	// And the hold taken at send was released on the way out, which is the other
 	// half of what a terminal transition owes its documents.
 	qt.Assert(t, qt.DeepEquals(docs.liftedDocs(), []string{"doc-1"}))
 }
@@ -382,7 +400,7 @@ func TestSweepSettlesTerminalRowsThatNeverHadAHorizon(t *testing.T) {
 
 	docs := &settleDocs{until: time.Now().UTC().Add(-90 * 24 * time.Hour), live: 1}
 	task := &retentionTask{cfg: RetentionConfig{
-		Store: m, Documents: docs, Audit: audit.New(nil, nil, nil, "", zap.NewNop()),
+		Store: m, Documents: docs, Audit: audit.New(nil, nil, nil, nil, "", zap.NewNop()),
 		Batch: 10, Grace: time.Hour, Logger: zap.NewNop(),
 	}}
 
@@ -401,7 +419,7 @@ func TestSettleFailureLeavesTheEnvelopeForTheNextPass(t *testing.T) {
 
 	docs := &settleDocs{retErr: errors.New("document service unreachable")}
 	task := &retentionTask{cfg: RetentionConfig{
-		Store: m, Documents: docs, Audit: audit.New(nil, nil, nil, "", zap.NewNop()),
+		Store: m, Documents: docs, Audit: audit.New(nil, nil, nil, nil, "", zap.NewNop()),
 		Batch: 10, Grace: time.Hour, Logger: zap.NewNop(),
 	}}
 
@@ -418,12 +436,140 @@ func TestSettleFailureLeavesTheEnvelopeForTheNextPass(t *testing.T) {
 	qt.Assert(t, qt.Equals(rows[0].ID, id))
 }
 
+// envelopeIn builds an envelope over doc-1 with one slot and takes it through the
+// given transitions.
+func envelopeIn(t *testing.T, m *store.Memory, transitions ...string) string {
+	t.Helper()
+	ctx := context.Background()
+
+	created, err := m.CreateEnvelope(ctx, store.CreateEnvelopeInput{Owner: "user-a", Title: "t", OrderPolicy: "parallel"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNil(m.AttachDocument(ctx, created.ID, "user-a", "doc-1", "hash-1")))
+	_, err = m.AddSlot(ctx, store.AddSlotInput{EnvelopeID: created.ID, Owner: "user-a", OrderIndex: 1})
+	qt.Assert(t, qt.IsNil(err))
+	for _, to := range transitions {
+		transition(t, m, created.ID, to)
+	}
+
+	return created.ID
+}
+
+func transition(t *testing.T, m *store.Memory, id, to string) {
+	t.Helper()
+	ctx := context.Background()
+
+	view, err := m.GetEnvelope(ctx, id, "user-a", "")
+	qt.Assert(t, qt.IsNil(err))
+	_, err = m.ApplyTransition(ctx, id, "user-a", to, view.Envelope.Version)
+	qt.Assert(t, qt.IsNil(err))
+}
+
+func repairTask(m store.Store, docs *settleDocs) *retentionTask {
+	return &retentionTask{cfg: RetentionConfig{
+		Store: m, Documents: docs, Audit: audit.New(nil, nil, nil, nil, "", zap.NewNop()),
+		Batch: 10, Grace: time.Hour, Logger: zap.NewNop(),
+	}}
+}
+
+// A cancelled envelope may never have been out, so the repair does not lift a freeze
+// that names no holder for it. One that expired was out.
+func TestTheRepairLiftsANamelessFreezeOnlyForAnEnvelopeThatWasOut(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path    []string
+		unnamed bool
+	}{
+		"cancelled": {[]string{"cancelled"}, false},
+		"expired":   {[]string{"sent", "expired"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := store.NewMemory()
+			envelopeIn(t, m, tc.path...)
+			docs := &settleDocs{}
+
+			qt.Check(t, qt.Equals(repairTask(m, docs).settleUnjudged(context.Background(), 10), 1))
+			qt.Check(t, qt.DeepEquals(docs.unnamed, []bool{tc.unnamed}))
+		})
+	}
+}
+
+// staleList answers the repair list as it was before the envelope moved on.
+type staleList struct {
+	*store.Memory
+
+	rows []store.UnsettledEnvelope
+}
+
+func (s staleList) ListUnsettledTerminal(context.Context, int) ([]store.UnsettledEnvelope, error) {
+	return s.rows, nil
+}
+
+// An envelope that is on the list but has been sent again since keeps its hold.
+func TestTheRepairSkipsAnEnvelopeThatIsNoLongerFinished(t *testing.T) {
+	m := store.NewMemory()
+	id := envelopeIn(t, m, "sent")
+	docs := &settleDocs{}
+	stale := staleList{Memory: m, rows: []store.UnsettledEnvelope{{ID: id, Documents: []string{"doc-1"}}}}
+
+	qt.Check(t, qt.Equals(repairTask(stale, docs).settleUnjudged(context.Background(), 10), 0))
+	qt.Check(t, qt.HasLen(docs.liftedDocs(), 0))
+}
+
+// A completed envelope reopened and sent while the repair was releasing it gets its
+// hold back, without the freeze of a first round when a slot is already signed, and
+// no horizon is recorded for it.
+func TestTheRepairTakesBackTheHoldOfAnEnvelopeSentMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	m := store.NewMemory()
+	id := envelopeIn(t, m, "sent")
+	view, err := m.GetEnvelope(ctx, id, "user-a", "")
+	qt.Assert(t, qt.IsNil(err))
+	_, err = m.MarkSlotSigned(ctx, id, view.Slots[0].ID, "sig-1", "ref-1", "")
+	qt.Assert(t, qt.IsNil(err))
+
+	docs := &settleDocs{}
+	docs.onRelease = func() {
+		transition(t, m, id, "draft")
+		transition(t, m, id, "sent")
+	}
+
+	qt.Check(t, qt.Equals(repairTask(m, docs).settleUnjudged(ctx, 10), 0))
+	qt.Check(t, qt.DeepEquals(docs.taken, []string{"doc-1 " + id + " false"}))
+
+	// No horizon: it would have the sweep retire the envelope that is out.
+	transition(t, m, id, "cancelled")
+	rows, err := m.ListUnsettledTerminal(ctx, 10)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.HasLen(rows, 1))
+}
+
+// An abandoned draft that is deleted gives back what it may still have held, without
+// touching a freeze that names no holder.
+func TestASweptDraftGivesBackItsDocuments(t *testing.T) {
+	for name, relErr := range map[string]error{"released": nil, "the release fails": errors.New("unreachable")} {
+		t.Run(name, func(t *testing.T) {
+			m := store.NewMemory()
+			id := envelopeIn(t, m)
+			docs := &settleDocs{relErr: relErr}
+			task := repairTask(m, docs)
+			task.cfg.DraftTTL = time.Nanosecond
+			time.Sleep(time.Millisecond)
+
+			task.runOnce(context.Background())
+
+			_, err := m.GetEnvelope(context.Background(), id, "user-a", "")
+			qt.Check(t, qt.ErrorIs(err, store.ErrNotFound))
+			qt.Check(t, qt.DeepEquals(docs.liftedDocs(), []string{"doc-1"}))
+			qt.Check(t, qt.DeepEquals(docs.unnamed, []bool{false}))
+		})
+	}
+}
+
 // Wired without a document service the sweep still runs, and never reaches for the
 // repair list — a nil client must disable the stage rather than panic in it.
 func TestSweepWithoutADocumentServiceSkipsTheRepair(t *testing.T) {
 	s := &recordingStore{}
 	task := &retentionTask{cfg: RetentionConfig{
-		Store: s, Audit: audit.New(nil, nil, nil, "", zap.NewNop()),
+		Store: s, Audit: audit.New(nil, nil, nil, nil, "", zap.NewNop()),
 		Batch: 10, Grace: time.Hour, Logger: zap.NewNop(),
 	}}
 

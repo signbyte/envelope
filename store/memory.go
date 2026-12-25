@@ -418,6 +418,11 @@ func (m *Memory) ApplyTransition(_ context.Context, id, owner, toStatus string, 
 	e.Status = toStatus
 	e.Version++
 	e.UpdatedAt = time.Now().UTC()
+	if toStatus == "sent" {
+		// An earlier round's horizon is not this round's (mirrors
+		// envelope.apply_transition).
+		e.RetentionUntil = time.Time{}
+	}
 
 	return &Transition{ID: id, Status: e.Status, Version: e.Version}, nil
 }
@@ -613,6 +618,27 @@ func (m *Memory) CaptureSignerName(_ context.Context, envelopeID, slotID, owner,
 	return nil
 }
 
+// EnvelopeState says where one envelope stands, whoever owns it (mirrors
+// envelope.envelope_state).
+func (m *Memory) EnvelopeState(_ context.Context, id string) (*EnvelopeState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	e, ok := m.envelopes[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+
+	out := &EnvelopeState{ID: id, Status: e.Status}
+	for _, s := range m.slots[id] {
+		if s.Status == "signed" {
+			out.HasSignedSlot = true
+		}
+	}
+
+	return out, nil
+}
+
 // SetRetentionUntil records the envelope's retention horizon. Not owner-scoped and
 // it does not move the version: this is bookkeeping about the envelope, not a
 // transition of it (mirrors envelope.set_retention_until).
@@ -694,6 +720,11 @@ func (m *Memory) SweepRetention(_ context.Context, w RetentionWindow) (*SweepRes
 		for _, e := range m.sweepCandidates(func(e *Envelope) bool {
 			return e.Status == "draft" && e.CreatedAt.Before(w.DraftBefore)
 		}, batch) {
+			swept := SweptDraft{ID: e.ID, Documents: []string{}}
+			for _, d := range m.docs[e.ID] {
+				swept.Documents = append(swept.Documents, d.DocumentID)
+			}
+			out.Drafts = append(out.Drafts, swept)
 			m.drop(e.ID)
 			out.DraftsDeleted++
 		}

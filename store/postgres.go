@@ -409,6 +409,21 @@ func (p *Postgres) SweepRetention(ctx context.Context, w RetentionWindow) (*Swee
 	return &out, nil
 }
 
+// EnvelopeState reads where one envelope stands via envelope.envelope_state.
+func (p *Postgres) EnvelopeState(ctx context.Context, id string) (*EnvelopeState, error) {
+	data, err := p.call(ctx, "envelope.envelope_state", map[string]any{"id": id})
+	if err != nil {
+		return nil, err
+	}
+
+	var out EnvelopeState
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("store: envelope_state: decode: %w", err)
+	}
+
+	return &out, nil
+}
+
 // ListUnsettledTerminal reads the repair list via envelope.list_unsettled_terminal.
 func (p *Postgres) ListUnsettledTerminal(ctx context.Context, limit int) ([]UnsettledEnvelope, error) {
 	body := map[string]any{}

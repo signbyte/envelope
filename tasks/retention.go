@@ -14,6 +14,7 @@ package tasks
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"azugo.io/core"
@@ -127,6 +128,8 @@ func (t *retentionTask) runOnce(ctx context.Context) {
 
 		// Each expiry is announced so whoever notifies the parties learns the
 		// envelope closed on its own deadline rather than by anyone's action.
+		t.releaseDrafts(ctx, res.Drafts)
+
 		for _, id := range res.Expired {
 			t.cfg.Audit.Expired(id)
 		}
@@ -196,16 +199,69 @@ func (t *retentionTask) settleUnjudged(ctx context.Context, batch int) int {
 
 	settled := 0
 	for _, e := range rows {
-		if err := settle.Terminal(ctx, t.cfg.Documents, t.cfg.Store, t.log(), e.ID, e.Documents); err != nil {
-			t.log().Error("could not settle a terminal envelope against its documents — it stays unretired until a later pass",
-				zap.String("envelope", e.ID), zap.Error(err))
-
-			continue
+		if t.settleOne(ctx, e) {
+			settled++
 		}
-		settled++
 	}
 
 	return settled
+}
+
+// settleOne settles one envelope off the repair list and reports whether it did.
+//
+// The list was read a moment ago and a completed envelope can be reopened and sent
+// since, so its state is asked for again just before the release, and once more
+// after it.
+func (t *retentionTask) settleOne(ctx context.Context, e store.UnsettledEnvelope) bool {
+	state, err := t.cfg.Store.EnvelopeState(ctx, e.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		t.log().Error("could not read a terminal envelope before settling it — it waits for a later pass",
+			zap.String("envelope", e.ID), zap.Error(err))
+
+		return false
+	}
+	if !settle.Finished(state.Status) {
+		return false
+	}
+
+	// A cancelled envelope may never have been out, and nothing here can tell, so a
+	// freeze that names no holder stays on its documents.
+	unnamed := state.Status != "cancelled"
+	releaseErr := settle.Release(ctx, t.cfg.Documents, t.log(), e.ID, e.Documents, unnamed)
+
+	open, err := settle.TakeBack(ctx, t.cfg.Documents, t.cfg.Store, t.log(), e.ID, e.Documents)
+	if err == nil && !open {
+		err = releaseErr
+		if err == nil {
+			err = settle.Horizon(ctx, t.cfg.Documents, t.cfg.Store, e.ID, e.Documents)
+		}
+	}
+	if err != nil {
+		t.log().Error("could not settle a terminal envelope against its documents — it stays unretired until a later pass",
+			zap.String("envelope", e.ID), zap.Error(err))
+
+		return false
+	}
+
+	return !open
+}
+
+// releaseDrafts gives back what a deleted draft may still have held: a send that
+// failed can leave a hold behind, and after the deletion nobody else gives it back.
+// Best effort: what cannot be released is logged, and the next envelope that is
+// refused because of it finds the holder gone and releases it.
+func (t *retentionTask) releaseDrafts(ctx context.Context, drafts []store.SweptDraft) {
+	if t.cfg.Documents == nil {
+		return
+	}
+	for _, d := range drafts {
+		// Release logs each document it could not give back. A freeze that names no
+		// holder stays: a draft was never out.
+		_ = settle.Release(ctx, t.cfg.Documents, t.log(), d.ID, d.Documents, false)
+	}
 }
 
 // defaultBatch is the fallback for a task wired without one, so a misconfiguration

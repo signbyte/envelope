@@ -206,7 +206,18 @@ func (a *App) initAudit() error {
 	// service logger because that sweep has no request whose logger it could borrow.
 	secEmitter := secevents.NewEmitter(secevents.NewLogSinkFor(a.Log()))
 
-	a.audit = audit.New(secEmitter, gc, broker.NewPublisher(transport, cfg.ServiceName), cfg.EnvelopeEventsTopic, a.Log())
+	// The key names an invited person in access records; without it they name none.
+	var psn *audit.Pseudonymizer
+	if cfg.PseudonymKey != "" {
+		var err error
+		if psn, err = audit.NewPseudonymizer([]byte(cfg.PseudonymKey)); err != nil {
+			return fmt.Errorf("envelope: audit pseudonym key: %w", err)
+		}
+	} else {
+		a.Log().Warn("AUDIT_SUBJECT_PSEUDONYM_KEY not set — access records will name no invited person")
+	}
+
+	a.audit = audit.New(secEmitter, gc, psn, broker.NewPublisher(transport, cfg.ServiceName), cfg.EnvelopeEventsTopic, a.Log())
 
 	// Retention: the envelope's own exit — expire what ran past its deadline, then
 	// delete what has no purpose left to serve (a finished envelope past its keep

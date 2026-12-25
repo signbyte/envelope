@@ -31,9 +31,9 @@ func TestReopenCompletedEnvelopeTakesASecondRound(t *testing.T) {
 	qt.Assert(t, qt.Equals(resp.StatusCode(), fasthttp.StatusOK))
 	fasthttp.ReleaseResponse(resp)
 
-	// The first round freezes the chain, as it must: nothing may be downloaded while
-	// the result is half-signed.
-	qt.Assert(t, qt.Equals(countFreezes(doer.freezes, true), 1))
+	// The first round holds the chain and freezes it, as it must: nothing may be
+	// downloaded while the result is half-signed.
+	qt.Assert(t, qt.Equals(countFreezes(doer.holds, true), 2))
 
 	sf := app.TestClient()
 	signCallback(t, sf, env.ID, env.SlotIDs[0], `{"signatureId":"sig-1"}`)
@@ -65,14 +65,14 @@ func TestReopenCompletedEnvelopeTakesASecondRound(t *testing.T) {
 	qt.Assert(t, qt.IsTrue(len(doer.grants) >= 1))
 	qt.Check(t, qt.IsTrue(strings.Contains(strings.Join(doer.grants, "|"), coSerial)))
 
-	// And the chain was NOT frozen again: still exactly ONE freeze across both rounds,
-	// the first round's. A re-freeze would take an already-released signed result back
-	// from the people who could download it, because someone else is adding a
-	// signature. Counted by content, because this recorder holds the LIFTS too (the
-	// first round's completion lifted the freeze, which is why the raw call count is
-	// not the assertion).
-	qt.Assert(t, qt.Equals(countFreezes(doer.freezes, true), 1))
-	qt.Check(t, qt.Equals(countFreezes(doer.freezes, false), 1))
+	// The second round takes the hold again but does NOT freeze: the only freezes across
+	// both rounds are the first round's two askings, before its send and after. A re-freeze would take an already
+	// released signed result back from the people who could download it, because
+	// someone else is adding a signature. The one release is the first round's
+	// completion.
+	qt.Assert(t, qt.Equals(countFreezes(doer.holds, true), 2))
+	qt.Check(t, qt.Equals(countFreezes(doer.holds, false), 2))
+	qt.Check(t, qt.HasLen(doer.releases, 1))
 
 	// One envelope, two slots, the first still signed.
 	resp, err = tc.Get("/api/v1/envelopes/"+env.ID, tc.WithHeader("X-Test-Scopes", "envelopes:read"))
@@ -172,12 +172,11 @@ func assertReopenRefused(t *testing.T, tc *azugo.TestClient, envID string) {
 	fasthttp.ReleaseResponse(resp)
 }
 
-// countFreezes counts the result-freeze calls of one polarity. The recorder keeps
-// freezes and lifts in one list, so a bare length says nothing about either.
+// countFreezes counts the hold calls that ask for the freeze, or that do not.
 func countFreezes(calls []string, frozen bool) int {
-	want := `"frozen":false`
+	want := `"freeze":false`
 	if frozen {
-		want = `"frozen":true`
+		want = `"freeze":true`
 	}
 	n := 0
 	for _, c := range calls {

@@ -5,6 +5,34 @@ runs the service or integrates against it.
 
 ## v0.6.1
 
+### Changed
+
+- **One document, one signing at a time.** `POST /api/v1/envelopes/{id}/send` answers `409 err:document:inAnotherSigning`
+  when a document of the envelope is out in another one; the envelope stays a draft. Ending one envelope no longer
+  unlocks a document that another still holds. **Deploy the document service that has the `signing-hold` and
+  `signing-release` routes, and the database release of the same change, before this version.**
+  A hold that an envelope left behind (it has ended, no longer exists, or has stayed a draft for ten minutes) is
+  released at the next send of the document, and a warning names both envelope ids.
+  Going back to an older version: what it finishes opens as before, but a document that was held at that moment keeps
+  its holder, so it cannot be bundled or edited (`409 err:document:outForSigning`) until this version is back and
+  releases it as left over.
+  **Before you upgrade,** lift the download freeze of every document that no open envelope covers
+  (`POST /api/v1/documents/{id}/result-freeze` with `{"frozen": false}`): an older version leaves one when a send fails
+  after it, and this version takes such a freeze for a signing that is still out and refuses the document.
+- **An envelope whose documents could not be released is tried again** on every sweep, and is not retired until it is.
+  A `404` from the document service counts as "no such document" only with the code `err:document:notFound`; any
+  other is a failure, answered `502` where a request is waiting.
+- **A draft deleted as abandoned gives back** any hold it still had on its documents.
+- **Access records no longer carry identity codes.** An invited person is named by a keyed pseudonym. Set
+  `AUDIT_SUBJECT_PSEUDONYM_KEY` (or `_FILE`), the same value as for the other services that name people; without it the
+  records name no invited person. A `_FILE` that is missing or empty stops the start. Records already posted or
+  waiting in the outbox keep what they held.
+- **go-gdpr-audit v1.5.0.** A record of access to personal data is no longer given up while the access audit is away: it
+  is sent again after a wait that grows to 5 minutes, without a maximum. One that the access audit refuses as invalid is
+  set aside and logged once.
+- **go-platform-kit v1.17.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
+  sign-in parameters read `[REDACTED]`; their names stay.
+
 ### Fixed
 
 - **A create that fails no longer leaves a draft behind.** `POST /api/v1/envelopes` makes the envelope before it
@@ -13,14 +41,8 @@ runs the service or integrates against it.
   before. No lifecycle event is published for it. The caller's listing shows it as `cancelled`. Nothing to do.
 - **An envelope that ends opens every document it held, also when one document's retention cannot be read.** The first
   such failure used to leave the download freeze on the documents after it until the repair pass. Nothing to do.
-
-### Changed
-
-- **go-gdpr-audit v1.5.0.** A record of access to personal data is no longer given up while the access audit is away: it
-  is sent again after a wait that grows to 5 minutes, without a maximum. One that the access audit refuses as invalid is
-  set aside and logged once.
-- **go-platform-kit v1.17.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
-  sign-in parameters read `[REDACTED]`; their names stay.
+- **A further signing round that expires lets its documents go.** It kept the retention date of the round before and
+  was passed over by the repair pass. Needs the database release of the same change.
 
 ## v0.6.0
 

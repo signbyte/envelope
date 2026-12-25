@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-quicktest/qt"
 )
@@ -76,6 +77,35 @@ func TestTransitionConflict(t *testing.T) {
 	// A second transition reusing the now-stale version 0 conflicts.
 	_, err = m.ApplyTransition(ctx, envID, "user-a", "cancelled", 0)
 	qt.Assert(t, qt.ErrorIs(err, ErrConflict))
+}
+
+// A further round does not carry the earlier round's horizon: with it, a round that
+// then ends by itself would not be listed for settling, and nothing would let its
+// documents go. The return to draft keeps it, which is how a reopened envelope is told
+// from an abandoned draft.
+func TestSendClearsTheEarlierRoundsHorizon(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	envID, _ := draftWithDocAndSlots(t, m, "user-a", false, 1)
+
+	for i, to := range []string{"sent", "completed", "draft"} {
+		_, err := m.ApplyTransition(ctx, envID, "user-a", to, i)
+		qt.Assert(t, qt.IsNil(err))
+		if to == "completed" {
+			qt.Assert(t, qt.IsNil(m.SetRetentionUntil(ctx, envID, time.Now().Add(time.Hour))))
+		}
+	}
+	qt.Check(t, qt.IsFalse(m.envelopes[envID].RetentionUntil.IsZero()))
+
+	for i, to := range []string{"sent", "expired"} {
+		_, err := m.ApplyTransition(ctx, envID, "user-a", to, 3+i)
+		qt.Assert(t, qt.IsNil(err))
+	}
+
+	unsettled, err := m.ListUnsettledTerminal(ctx, 10)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.HasLen(unsettled, 1))
+	qt.Check(t, qt.Equals(unsettled[0].ID, envID))
 }
 
 // Sequential ordering: slot 2 is not eligible until slot 1 is signed; parallel

@@ -32,7 +32,7 @@ type ownedDoer struct {
 
 func (d *ownedDoer) DoServiceOnBehalf(_ context.Context, _, _, _, _, _, fullURL string, _ http.Header, _ []byte) (*authclient.BackgroundResponse, error) {
 	if path.Base(fullURL) != "doc-1" {
-		return &authclient.BackgroundResponse{StatusCode: http.StatusNotFound, Body: []byte(`{}`)}, nil
+		return &authclient.BackgroundResponse{StatusCode: http.StatusNotFound, Body: []byte(`{"code":"err:document:notFound","status":404}`)}, nil
 	}
 
 	return &authclient.BackgroundResponse{StatusCode: http.StatusOK, Body: docMeta("doc-1", "svc:test-client", "hash-1")}, nil
@@ -113,8 +113,8 @@ func statuses(t *testing.T, tc *azugo.TestClient) []string {
 }
 
 // A create that fails after the draft was made leaves it cancelled, records how long
-// it is kept, answers the refusal itself and announces nothing. The download freeze of
-// a document already on it stays: it is another envelope's, out for signing.
+// it is kept, answers the refusal itself and announces nothing. Nothing is released
+// for a document already on it: the draft was never sent, so it holds none.
 func TestFailedCreateCancelsItsDraft(t *testing.T) {
 	cases := map[string]struct {
 		body   string
@@ -147,7 +147,9 @@ func TestFailedCreateCancelsItsDraft(t *testing.T) {
 			qt.Check(t, qt.IsTrue(strings.Contains(body, c.code)), qt.Commentf("%s", body))
 
 			qt.Check(t, qt.DeepEquals(statuses(t, tc), []string{"cancelled"}))
-			qt.Check(t, qt.IsFalse(doer.made(`/api/v1/documents/doc-1/result-freeze {"frozen":false}`)))
+			qt.Check(t, qt.IsFalse(slices.ContainsFunc(doer.calls, func(call string) bool {
+				return strings.Contains(call, "/signing-release")
+			})))
 			qt.Check(t, qt.IsTrue(doer.made("/api/v1/documents/doc-1/retention ")))
 
 			qt.Check(t, qt.HasLen(cap.eventTypes(), 0))

@@ -198,7 +198,7 @@ func TestGetEnvelopeOwnerFilter404(t *testing.T) {
 // Attaching a document the user does not own (the document service returns 404) is
 // surfaced as a 404, indistinguishable from an absent reference.
 func TestAttachNotOwnedIs404(t *testing.T) {
-	app := appWithDocs(t, stubDoer{status: http.StatusNotFound, body: []byte(`{"error":"not_found"}`)})
+	app := appWithDocs(t, stubDoer{status: http.StatusNotFound, body: []byte(`{"code":"err:document:notFound","status":404}`)})
 	app.Start(t)
 	defer app.Stop()
 	tc := app.TestClient()
@@ -210,6 +210,24 @@ func TestAttachNotOwnedIs404(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	qt.Assert(t, qt.Equals(resp.StatusCode(), fasthttp.StatusNotFound))
 	fasthttp.ReleaseResponse(resp)
+}
+
+// A 404 that does not say the document is missing is a failure of the call, not an
+// answer about the document.
+func TestAttachAgainstABare404IsAFailure(t *testing.T) {
+	app := appWithDocs(t, stubDoer{status: http.StatusNotFound, body: []byte(`{}`)})
+	app.Start(t)
+	defer app.Stop()
+	tc := app.TestClient()
+
+	env := createEnvelope(t, tc, `{"title":"a"}`)
+
+	resp, err := tc.Post("/api/v1/envelopes/"+env.ID+"/documents", []byte(`{"documentId":"doc-x"}`),
+		tc.WithHeader("X-Test-Scopes", "envelopes:write"), tc.WithHeader("Authorization", authToken))
+	qt.Assert(t, qt.IsNil(err))
+	defer fasthttp.ReleaseResponse(resp)
+	qt.Check(t, qt.Equals(resp.StatusCode(), fasthttp.StatusBadGateway))
+	qt.Check(t, qt.IsFalse(strings.Contains(string(resp.Body()), "err:document:notFound")))
 }
 
 // The eligibility gate over the routes: a sequential envelope opens slot 1 and gates
@@ -392,11 +410,12 @@ func TestFindEnvelopesForDocumentOverRoutes(t *testing.T) {
 
 // recordingDoer answers on-behalf reads with scripted metadata (for attach) and
 // records the service calls (DoService) the send path makes, split by target:
-// document-chain ACL grants and result-freeze flips.
+// document-chain ACL grants, signing holds and releases.
 type recordingDoer struct {
-	meta    []byte
-	grants  []string // the request bodies of the document-chain ACL grant calls
-	freezes []string // the request bodies of the result-freeze calls
+	meta     []byte
+	grants   []string // the request bodies of the document-chain ACL grant calls
+	holds    []string // the request bodies of the signing-hold calls
+	releases []string // the request bodies of the signing-release calls
 }
 
 func (d *recordingDoer) DoServiceOnBehalf(_ context.Context, _, _, _, _, _, _ string, _ http.Header, _ []byte) (*authclient.BackgroundResponse, error) {
@@ -405,8 +424,10 @@ func (d *recordingDoer) DoServiceOnBehalf(_ context.Context, _, _, _, _, _, _ st
 
 func (d *recordingDoer) DoService(_ context.Context, _, _, _ string, url string, _ http.Header, body []byte) (*authclient.BackgroundResponse, error) {
 	switch {
-	case strings.Contains(url, "/result-freeze"):
-		d.freezes = append(d.freezes, string(body))
+	case strings.HasSuffix(url, "/signing-hold"):
+		d.holds = append(d.holds, string(body))
+	case strings.HasSuffix(url, "/signing-release"):
+		d.releases = append(d.releases, string(body))
 	default:
 		d.grants = append(d.grants, string(body))
 	}
@@ -448,10 +469,13 @@ func TestSendGrantsParticipantACL(t *testing.T) {
 	qt.Assert(t, qt.Equals(len(doer.grants), 1))
 	qt.Assert(t, qt.IsTrue(strings.Contains(doer.grants[0], coSerial)))
 
-	// ...and exactly one result-freeze flip: the send locks the chain's signed
-	// result for the signing window (it opens at the terminal transition).
-	qt.Assert(t, qt.Equals(len(doer.freezes), 1))
-	qt.Assert(t, qt.IsTrue(strings.Contains(doer.freezes[0], `"frozen":true`)))
+	// ...and one hold under the envelope's id, asked for before the send and once more
+	// after it: the send locks the chain's signed result for the signing window (it opens
+	// at the terminal transition).
+	qt.Assert(t, qt.HasLen(doer.holds, 2))
+	qt.Check(t, qt.Equals(doer.holds[1], doer.holds[0]))
+	qt.Check(t, qt.IsTrue(strings.Contains(doer.holds[0], `"freeze":true`)))
+	qt.Check(t, qt.IsTrue(strings.Contains(doer.holds[0], `"holder":"`+env.ID+`"`)))
 }
 
 // The signer inbox over the routes: a co-signer (matched by serial) sees exactly the one

@@ -19,7 +19,7 @@ import (
 func observedRecorder() (*Recorder, *observer.ObservedLogs) {
 	core, logs := observer.New(zapcore.InfoLevel)
 
-	return New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, "", zap.New(core)), logs
+	return New(secevents.NewEmitter(secevents.NewLogSinkFor(zap.New(core))), nil, nil, nil, "", zap.New(core)), logs
 }
 
 // attrs pulls the attribute map off the one recorded security event.
@@ -154,7 +154,7 @@ func TestRetentionSweptRecordsADeletionOnlySweep(t *testing.T) {
 // wrong trade.
 func TestRetentionSweptIsSafeWithoutAnEmitter(t *testing.T) {
 	core, logs := observer.New(zapcore.InfoLevel)
-	New(nil, nil, nil, "", zap.New(core)).RetentionSwept(1, 1, 1, 0, time.Hour, time.Hour)
+	New(nil, nil, nil, nil, "", zap.New(core)).RetentionSwept(1, 1, 1, 0, time.Hour, time.Hour)
 	qt.Assert(t, qt.Equals(logs.FilterMessage("security_event").Len(), 0))
 
 	var nilRecorder *Recorder
