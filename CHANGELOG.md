@@ -3,6 +3,25 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.6.1
+
+### Fixed
+
+- **A create that fails no longer leaves a draft behind.** `POST /api/v1/envelopes` makes the envelope before it
+  attaches the documents and adds the slots, and a refusal there (a document that is not the caller's, a slot over the
+  limit) left a draft whose id the caller was never told. That draft is now cancelled; the caller gets the same error as
+  before. No lifecycle event is published for it. The caller's listing shows it as `cancelled`. Nothing to do.
+- **An envelope that ends opens every document it held, also when one document's retention cannot be read.** The first
+  such failure used to leave the download freeze on the documents after it until the repair pass. Nothing to do.
+
+### Changed
+
+- **go-gdpr-audit v1.5.0.** A record of access to personal data is no longer given up while the access audit is away: it
+  is sent again after a wait that grows to 5 minutes, without a maximum. One that the access audit refuses as invalid is
+  set aside and logged once.
+- **go-platform-kit v1.17.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
+  sign-in parameters read `[REDACTED]`; their names stay.
+
 ## v0.6.0
 
 ### Changed

@@ -125,6 +125,30 @@ func TestTerminalRefusesToPinAHorizonItCouldNotRead(t *testing.T) {
 	}
 }
 
+// An envelope that never froze its documents records its horizon and lifts nothing.
+func TestHorizonLeavesTheFreezeAlone(t *testing.T) {
+	until := time.Now().UTC().Add(240 * time.Hour)
+	docs := &perDocDocs{answers: map[string]answer{"a": {until: until, live: 1}}}
+	rec := &recorder{}
+
+	err := Horizon(context.Background(), docs, rec, "env-1", []string{"a"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsTrue(rec.until.Equal(until)))
+	qt.Check(t, qt.HasLen(docs.lifted, 0))
+}
+
+// A retention that cannot be read stops the horizon, not the lift: every document of
+// the envelope is still opened.
+func TestTerminalLiftsEveryFreezeWhenARetentionCannotBeRead(t *testing.T) {
+	docs := &perDocDocs{answers: map[string]answer{"a": {err: errors.New("connection refused")}, "b": {live: 1}}}
+	rec := &recorder{}
+
+	err := Terminal(context.Background(), docs, rec, zap.NewNop(), "env-1", []string{"a", "b"})
+	qt.Assert(t, qt.IsNotNil(err))
+	qt.Check(t, qt.DeepEquals(docs.lifted, []string{"a", "b"}))
+	qt.Check(t, qt.IsFalse(rec.called))
+}
+
 // The two obligations are independent: a freeze that cannot be lifted leaves the
 // chain locked-but-visible, and must not also cost the envelope its horizon — that
 // would turn one recoverable failure into two.

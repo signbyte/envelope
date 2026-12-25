@@ -277,6 +277,9 @@ func (a *App) Documents() *clients.Documents { return a.documents }
 // unconfigured). The routes call it on each transition.
 func (a *App) Audit() *audit.Recorder { return a.audit }
 
+// SetStore replaces the durable-state store (test use only).
+func (a *App) SetStore(s store.Store) { a.store = s }
+
 // SetAuthMiddleware overrides the inbound auth middleware (test use only).
 func (a *App) SetAuthMiddleware(mw azugo.RequestHandlerFunc) { a.authMW = mw }
 

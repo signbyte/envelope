@@ -51,13 +51,22 @@ func Terminal(ctx context.Context, docs Documents, horizons Horizons, log *zap.L
 		log = zap.NewNop()
 	}
 
-	var horizon time.Time
 	for _, id := range docIDs {
 		if err := docs.SetResultFreeze(ctx, id, false); err != nil {
 			log.Error("download-freeze lift failed — the chain stays locked until re-lifted",
 				zap.String("document", id), zap.Error(err))
 		}
+	}
 
+	return Horizon(ctx, docs, horizons, envelopeID, docIDs)
+}
+
+// Horizon records how long the envelope must be kept and leaves the freeze alone. It
+// is for an envelope that never froze its documents, because it was never sent: the
+// same document may be out in another envelope, whose freeze is not this one's to lift.
+func Horizon(ctx context.Context, docs Documents, horizons Horizons, envelopeID string, docIDs []string) error {
+	var horizon time.Time
+	for _, id := range docIDs {
 		until, live, err := docs.ChainRetention(ctx, id)
 		if err != nil {
 			// A document the service no longer knows puts no floor under the

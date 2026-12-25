@@ -200,7 +200,6 @@ func (c *Configuration) GDPRConfig() gdpr.Configuration {
 		Scope:            c.AccessAuditScope,
 		Timeout:          gdpr.DefaultTimeout,
 		OutboxCapacity:   gdpr.DefaultOutboxCapacity,
-		MaxRetries:       gdpr.DefaultMaxRetries,
 		RetryBackoff:     gdpr.DefaultRetryBackoff,
 		BreakerThreshold: gdpr.DefaultBreakerThreshold,
 		BreakerCooldown:  gdpr.DefaultBreakerCooldown,

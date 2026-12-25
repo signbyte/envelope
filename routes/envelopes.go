@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -53,31 +54,98 @@ func (r *router) createEnvelope(ctx *azugo.Context) {
 		return
 	}
 
-	// Attach any initial document references (validated on behalf of the user).
-	for _, docID := range req.Documents {
-		if err := r.attachOnBehalf(ctx, created.ID, owner, docID); err != nil {
-			r.mapErr(ctx, err)
+	// The envelope exists from here on. A create is all or nothing to its caller, who
+	// is not told the id of one that fails, so the draft is cancelled.
+	slotIDs, err := r.fillDraft(ctx, created.ID, owner, req)
+	if err != nil {
+		r.cancelFailedCreate(ctx, created.ID, owner)
+		r.mapErr(ctx, err)
 
-			return
-		}
-	}
-
-	// Define any initial slots.
-	slotIDs := make([]string, 0, len(req.Slots))
-	for _, s := range req.Slots {
-		id, err := r.Store().AddSlot(ctx, slotInputToStore(created.ID, owner, s))
-		if err != nil {
-			r.mapErr(ctx, err)
-
-			return
-		}
-		slotIDs = append(slotIDs, id)
+		return
 	}
 
 	r.Audit().Created(ctx, owner, created.ID, slotIdentities(req.Slots))
 
 	ctx.StatusCode(fasthttp.StatusCreated)
 	ctx.JSON(&createEnvelopeResponse{ID: created.ID, Status: created.Status, Version: created.Version, SlotIDs: slotIDs})
+}
+
+// fillDraft puts what a create request names onto the new draft: the document
+// references (validated on behalf of the user), then the signer slots. It returns
+// the slot ids, or the first refusal.
+func (r *router) fillDraft(ctx *azugo.Context, id, owner string, req createEnvelopeRequest) ([]string, error) {
+	for _, docID := range req.Documents {
+		if err := r.attachOnBehalf(ctx, id, owner, docID); err != nil {
+			return nil, err
+		}
+	}
+
+	slotIDs := make([]string, 0, len(req.Slots))
+	for _, s := range req.Slots {
+		slotID, err := r.Store().AddSlot(ctx, slotInputToStore(id, owner, s))
+		if err != nil {
+			return nil, err
+		}
+		slotIDs = append(slotIDs, slotID)
+	}
+
+	return slotIDs, nil
+}
+
+// cancelTimeout bounds the cancelling of a draft whose create failed.
+const cancelTimeout = 10 * time.Second
+
+// cancelFailedCreate cancels the draft a failed create left. Nothing is published:
+// nobody was told the envelope was created, so a cancelled event would tell of a
+// signing that never was. The documents already on it keep their download freeze:
+// this draft was never sent, so a freeze on one of them is another envelope's. A
+// failure here is only logged, because the caller is owed the error that failed the
+// create; the draft then stays until the retention sweep takes it.
+func (r *router) cancelFailedCreate(ctx *azugo.Context, id, owner string) {
+	// Not the request's own cancellation: the caller may be gone, which can be why
+	// the create failed.
+	cctx, stop := context.WithTimeout(context.WithoutCancel(ctx.Unpooled()), cancelTimeout)
+	defer stop()
+
+	_, docIDs, err := r.cancel(cctx, id, owner)
+	if err != nil {
+		ctx.Log().Error("could not cancel the draft of a failed create",
+			zap.String("envelope", id), zap.Error(err))
+
+		return
+	}
+
+	docs := r.Documents()
+	if docs == nil {
+		return
+	}
+
+	if err := settle.Horizon(cctx, docs, r.Store(), id, docIDs); err != nil {
+		ctx.Log().Error("could not record how long the draft of a failed create must be kept — it will not be retired until the repair pass reaches it",
+			zap.String("envelope", id), zap.Error(err))
+	}
+}
+
+// cancel moves the owner's envelope to cancelled (compare-and-set on the current
+// version) and returns the documents it held, which the caller then settles.
+func (r *router) cancel(ctx context.Context, id, owner string) (*store.Transition, []string, error) {
+	// Cancel is an owner-only transition; its read stays owner-scoped (no caller serial).
+	view, err := r.Store().GetEnvelope(ctx, id, owner, "")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	res, err := r.Store().ApplyTransition(ctx, id, owner, "cancelled", view.Envelope.Version)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	docIDs := make([]string, 0, len(view.Documents))
+	for _, d := range view.Documents {
+		docIDs = append(docIDs, d.DocumentID)
+	}
+
+	return res, docIDs, nil
 }
 
 // listEnvelopes — GET /api/v1/envelopes?limit=&cursor=: the caller's envelopes,
@@ -326,15 +394,7 @@ func (r *router) cancelEnvelope(ctx *azugo.Context) {
 	id := ctx.Params.String("id")
 	owner := ctx.User().ID()
 
-	// Cancel is an owner-only transition; its read stays owner-scoped (no caller serial).
-	view, err := r.Store().GetEnvelope(ctx, id, owner, "")
-	if err != nil {
-		r.mapErr(ctx, err)
-
-		return
-	}
-
-	res, err := r.Store().ApplyTransition(ctx, id, owner, "cancelled", view.Envelope.Version)
+	res, docIDs, err := r.cancel(ctx, id, owner)
 	if err != nil {
 		r.mapErr(ctx, err)
 
@@ -342,10 +402,6 @@ func (r *router) cancelEnvelope(ctx *azugo.Context) {
 	}
 
 	// Terminal — lift the download freeze on the envelope's chains.
-	docIDs := make([]string, 0, len(view.Documents))
-	for _, d := range view.Documents {
-		docIDs = append(docIDs, d.DocumentID)
-	}
 	r.settleTerminal(ctx, id, docIDs)
 
 	r.Audit().Cancelled(ctx, owner, id)
