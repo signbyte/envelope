@@ -457,3 +457,23 @@ type signedResponse struct {
 	Idempotent     bool   `json:"idempotent,omitempty"`
 	EnvelopeStatus string `json:"envelopeStatus,omitempty"`
 }
+
+// claimFinishingRequest is the body of a claim of a slot's finishing: the signing
+// job that asks, and how long the claim lives when not ended sooner (absent takes
+// the data layer's default).
+type claimFinishingRequest struct {
+	JobID      string `json:"jobId" validate:"required"`
+	TTLSeconds int    `json:"ttlSeconds" validate:"omitempty,min=1,max=600"`
+}
+
+// Validate implements azugo.Validator.
+func (r *claimFinishingRequest) Validate(ctx *azugo.Context) error {
+	return ctx.Validate().Struct(r)
+}
+
+// finishingResponse answers a claim: granted until then, or refused for a reason.
+type finishingResponse struct {
+	Granted bool   `json:"granted"`
+	Reason  string `json:"reason,omitempty"`
+	Until   string `json:"until,omitempty"`
+}

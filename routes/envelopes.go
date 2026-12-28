@@ -126,13 +126,26 @@ func (r *router) cancelFailedCreate(ctx *azugo.Context, id, owner string) {
 	}
 }
 
+// errEnded is the refusal to cancel an envelope that ended some other way.
+var errEnded = errors.New("a completed, declined or expired envelope is not cancelled")
+
 // cancel moves the owner's envelope to cancelled (compare-and-set on the current
-// version) and returns the documents it held, which the caller then settles.
+// version) and returns the documents it held, which the caller then settles. The
+// version makes the status read here hold at the write: an envelope that ended in
+// between has moved on, and the write is refused. One that is cancelled already is
+// answered as it stands, with nothing written and no documents to settle.
 func (r *router) cancel(ctx context.Context, id, owner string) (*store.Transition, []string, string, error) {
 	// Cancel is an owner-only transition; its read stays owner-scoped (no caller serial).
 	view, err := r.Store().GetEnvelope(ctx, id, owner, "")
 	if err != nil {
 		return nil, nil, "", err
+	}
+
+	switch view.Envelope.Status {
+	case "cancelled":
+		return &store.Transition{ID: id, Status: view.Envelope.Status, Version: view.Envelope.Version}, nil, view.Envelope.Status, nil
+	case "completed", "declined", "expired":
+		return nil, nil, "", errEnded
 	}
 
 	res, err := r.Store().ApplyTransition(ctx, id, owner, "cancelled", view.Envelope.Version)
@@ -418,6 +431,12 @@ func (r *router) cancelEnvelope(ctx *azugo.Context) {
 
 		return
 	}
+	if was == "cancelled" {
+		// Cancelled before: a caller whose first answer was lost gets the same one.
+		ctx.JSON(&transitionResponse{ID: res.ID, Status: res.Status, Version: res.Version})
+
+		return
+	}
 
 	// Terminal — release the envelope's hold on its chains. A freeze that names no
 	// holder is this envelope's to lift only if it was out when it was cancelled: a
@@ -623,6 +642,61 @@ func (r *router) captureSignerName(ctx *azugo.Context) {
 	}
 
 	ctx.JSON(map[string]string{"id": ctx.Params.String("slot")})
+}
+
+// claimFinishing — POST /api/v1/envelopes/{id}/slots/{slot}/finishing: the
+// signing service says it is about to store this slot's signature. Not
+// owner-scoped, like the signed callback. Granted, the envelope is not cancelled,
+// declined, expired or returned to draft until the signature is reported, the
+// claim is given back or it ends by itself; refused, the answer says why and the
+// signature must not be stored.
+func (r *router) claimFinishing(ctx *azugo.Context) {
+	if !r.requireScope(ctx, "transition") {
+		return
+	}
+
+	var req claimFinishingRequest
+	if err := ctx.Body.JSON(&req); err != nil { // auto-validates
+		ctx.Error(err)
+
+		return
+	}
+
+	res, err := r.Store().ClaimSlotFinishing(ctx, ctx.Params.String("id"), ctx.Params.String("slot"), req.JobID, req.TTLSeconds)
+	if err != nil {
+		r.mapErr(ctx, err)
+
+		return
+	}
+
+	out := &finishingResponse{Granted: res.Granted, Reason: res.Reason}
+	if res.Granted {
+		out.Until = res.Until.UTC().Format(time.RFC3339)
+	}
+	ctx.JSON(out)
+}
+
+// releaseFinishing — DELETE /api/v1/envelopes/{id}/slots/{slot}/finishing?jobId=:
+// the signature was not stored after all. Another job's claim is left as it is.
+func (r *router) releaseFinishing(ctx *azugo.Context) {
+	if !r.requireScope(ctx, "transition") {
+		return
+	}
+
+	jobID, err := ctx.Query.String("jobId")
+	if err != nil {
+		ctx.Error(err)
+
+		return
+	}
+
+	if err := r.Store().ReleaseSlotFinishing(ctx, ctx.Params.String("id"), ctx.Params.String("slot"), jobID); err != nil {
+		r.mapErr(ctx, err)
+
+		return
+	}
+
+	ctx.StatusCode(fasthttp.StatusNoContent)
 }
 
 // attachOnBehalf validates a document reference on behalf of the user (it exists
@@ -926,6 +1000,15 @@ func (r *router) mapErr(ctx *azugo.Context, err error) {
 	case errors.Is(err, store.ErrConflict):
 		ctx.Error(pkerrors.NewProblem("err:envelope:conflict",
 			pkerrors.WithDetail("the envelope changed concurrently; reload and retry")))
+	case errors.Is(err, errEnded):
+		ctx.Error(pkerrors.NewProblem("err:envelope:invalidState",
+			pkerrors.WithStatus(fasthttp.StatusConflict),
+			pkerrors.WithDetail(errEnded.Error())))
+	case errors.Is(err, store.ErrFinishing):
+		ctx.Error(pkerrors.NewProblem("err:envelope:finishing",
+			pkerrors.WithStatus(fasthttp.StatusConflict),
+			pkerrors.WithTitle("A signature is being added. Try again in a moment."),
+			pkerrors.WithDetail("a signature is being added to this envelope; it can be closed when that has ended")))
 	case errors.Is(err, store.ErrDuplicate):
 		ctx.Error(pkerrors.NewProblem("err:envelope:duplicate",
 			pkerrors.WithDetail(err.Error())))

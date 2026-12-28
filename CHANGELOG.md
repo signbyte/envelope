@@ -3,6 +3,39 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.7.0
+
+**Deploy in this order: the database release of the same change, this service, the signing orchestrator, the web
+application.** The orchestrator that goes with this version cannot store a signature on an older envelope service.
+
+### Added
+
+- **The claim before a signature is stored.** `POST /api/v1/envelopes/{id}/slots/{slot}/finishing`
+  `{"jobId","ttlSeconds"}` answers `200 {"granted":true,"until"}` or `200 {"granted":false,"reason"}` (`cancelled`,
+  `declined`, `expired`, `slot_signed`, `not_open`, `busy`), and `DELETE …/finishing?jobId=` gives the claim back with
+  `204`. Both need `envelopes:transition`, which the signing service already holds.
+
+### Changed
+
+- **A cancelled signing stays cancelled.** While a claim lives, a cancel, a decline and a return to draft answer
+  `409 err:envelope:finishing` ("A signature is being added. Try again in a moment.") and can be repeated, and the
+  expiry sweep leaves the envelope for its next pass. A signature reported on a cancelled, declined or expired envelope
+  is recorded on its slot and no longer turns the envelope into a completed one.
+- **Only an envelope that has not ended is cancelled.** `POST /api/v1/envelopes/{id}/cancel` on a completed, declined or
+  expired envelope answers `409 err:envelope:invalidState`; it used to mark it cancelled, so a cancel pressed again
+  after the last signature landed cancelled a completed envelope. On an envelope that is cancelled already it answers
+  `200` as before, without writing or announcing anything a second time; so a cancel whose event was lost when the
+  service stopped at that moment is not announced by repeating it.
+- **go-platform-kit v1.20.0.** The start waits up to 30 seconds for a file named by a `<NAME>_FILE` variable to exist
+  and hold something; `SECRET_FILE_WAIT` changes the wait and `0` turns it off. A file that never comes still stops
+  the start where it did, half a minute later.
+  The image’s `health` command never waits.
+- **With it, what go-platform-kit v1.19.0 brought:** the request log carries a request’s path without its query, and
+  a referrer without its query and fragment; a request the server refuses before routing it is no longer written with
+  its raw bytes. **Logs already written may still hold them:** look for `error when reading request headers` and
+  `contents:`, remove those lines or restrict who reads them, and treat tokens and cookies found there as exposed.
+  A dashboard or search that reads a query from the request log finds nothing.
+
 ## v0.6.1
 
 ### Changed
