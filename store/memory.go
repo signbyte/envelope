@@ -14,6 +14,13 @@ import (
 // names no batch, so the two backends drain a backlog at the same rate.
 const defaultSweepBatch = 500
 
+// The life of a slot's finishing claim when none is named, and the longest one
+// (mirrors envelope.claim_slot_finishing).
+const (
+	defaultFinishingSeconds = 300
+	maxFinishingSeconds     = 600
+)
+
 // Memory is an in-memory Store for development/test (no DB). It is NOT durable —
 // state is lost on restart — and exists so the service boots and the routes are
 // testable without Postgres. It reproduces the data layer's owner-filtering,
@@ -24,6 +31,9 @@ type Memory struct {
 	envelopes map[string]*Envelope
 	slots     map[string][]*Slot        // envelope id -> slots (in insert order)
 	docs      map[string][]*DocumentRef // envelope id -> document refs
+	// now is the clock a slot's finishing claim and an envelope's expiry are
+	// judged by.
+	now func() time.Time
 }
 
 // NewMemory returns an empty in-memory store.
@@ -32,6 +42,7 @@ func NewMemory() *Memory {
 		envelopes: make(map[string]*Envelope),
 		slots:     make(map[string][]*Slot),
 		docs:      make(map[string][]*DocumentRef),
+		now:       time.Now,
 	}
 }
 
@@ -414,6 +425,12 @@ func (m *Memory) ApplyTransition(_ context.Context, id, owner, toStatus string, 
 	if e.Version != expectedVersion {
 		return nil, ErrConflict
 	}
+	switch toStatus {
+	case "cancelled", "declined", "expired", "draft":
+		if m.finishing(id) {
+			return nil, ErrFinishing
+		}
+	}
 
 	e.Status = toStatus
 	e.Version++
@@ -530,6 +547,7 @@ func (m *Memory) MarkSlotSigned(_ context.Context, envelopeID, slotID, signature
 		slot.JobID = jobID
 	}
 	slot.SignedAt = time.Now().UTC()
+	slot.FinishingJob, slot.FinishingUntil = "", time.Time{}
 
 	if e.Status == "sent" {
 		e.Status = "in_progress"
@@ -538,14 +556,93 @@ func (m *Memory) MarkSlotSigned(_ context.Context, envelopeID, slotID, signature
 	// Roll up to completed only when every slot is signed AND all signatures landed in
 	// one shared container. Divergent containers (more than one distinct ref) must not
 	// read as completed — that should be impossible (one container per chain), so leave
-	// the envelope in_progress for reconciliation instead.
-	if m.allSigned(envelopeID) && m.converged(envelopeID) && e.Status != "completed" {
+	// the envelope in_progress for reconciliation instead. Only an envelope that is
+	// out is completed: a closed one stays closed.
+	if m.allSigned(envelopeID) && m.converged(envelopeID) && (e.Status == "sent" || e.Status == "in_progress") {
 		e.Status = "completed"
 		e.Version++
 	}
 	e.UpdatedAt = time.Now().UTC()
 
 	return &SignedResult{ID: slotID, Status: "signed", EnvelopeStatus: e.Status, DocIDs: m.docIDs(envelopeID)}, nil
+}
+
+// ClaimSlotFinishing claims the storing of a slot's signature (mirrors
+// envelope.claim_slot_finishing).
+func (m *Memory) ClaimSlotFinishing(_ context.Context, envelopeID, slotID, jobID string, ttlSeconds int) (*Finishing, error) {
+	if envelopeID == "" || slotID == "" || jobID == "" {
+		return nil, ErrInvalid
+	}
+	if ttlSeconds == 0 {
+		ttlSeconds = defaultFinishingSeconds
+	}
+	ttlSeconds = min(max(ttlSeconds, 1), maxFinishingSeconds)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	e, ok := m.envelopes[envelopeID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	slot := m.findSlot(envelopeID, slotID)
+	if slot == nil {
+		return nil, ErrNotFound
+	}
+
+	now := m.now()
+	var reason string
+	switch {
+	case e.Status == "cancelled" || e.Status == "declined" || e.Status == "expired":
+		reason = e.Status
+	case slot.Status == "signed":
+		reason = ReasonSlotSigned
+	case e.Status != "sent" && e.Status != "in_progress":
+		reason = ReasonNotOpen
+	case !e.Expiry.IsZero() && e.Expiry.Before(now):
+		reason = ReasonExpired
+	case slot.Status == "declined":
+		reason = ReasonDeclined
+	case slot.FinishingUntil.After(now) && slot.FinishingJob != jobID:
+		reason = ReasonBusy
+	}
+	if reason != "" {
+		return &Finishing{Reason: reason}, nil
+	}
+
+	slot.FinishingJob = strings.Clone(jobID)
+	slot.FinishingUntil = now.Add(time.Duration(ttlSeconds) * time.Second).UTC()
+
+	return &Finishing{Granted: true, Until: slot.FinishingUntil}, nil
+}
+
+// ReleaseSlotFinishing clears the claim when this job holds it.
+func (m *Memory) ReleaseSlotFinishing(_ context.Context, envelopeID, slotID, jobID string) error {
+	if envelopeID == "" || slotID == "" || jobID == "" {
+		return ErrInvalid
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if slot := m.findSlot(envelopeID, slotID); slot != nil && slot.FinishingJob == jobID {
+		slot.FinishingJob, slot.FinishingUntil = "", time.Time{}
+	}
+
+	return nil
+}
+
+// finishing reports whether a signature is being stored on any of the envelope's
+// slots, so it must not be closed now. Caller holds the lock.
+func (m *Memory) finishing(envelopeID string) bool {
+	now := m.now()
+	for _, s := range m.slots[envelopeID] {
+		if s.FinishingUntil.After(now) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // docIDs collects the envelope's attached document ids, sorted. Caller holds the lock.
@@ -576,6 +673,10 @@ func (m *Memory) DeclineSlot(_ context.Context, envelopeID, slotID, owner, calle
 	slot := m.findSlot(envelopeID, slotID)
 	if slot == nil || !canActOnSlot(e, slot, owner, callerSerial) || slot.Status == "signed" {
 		return nil, ErrNotFound
+	}
+	// Judged after the right to the slot, so that one without it learns nothing.
+	if m.finishing(envelopeID) {
+		return nil, ErrFinishing
 	}
 
 	slot.Status = "declined"
@@ -685,7 +786,9 @@ func (m *Memory) SweepRetention(_ context.Context, w RetentionWindow) (*SweepRes
 	if !w.ExpireBefore.IsZero() {
 		for _, e := range m.sweepCandidates(func(e *Envelope) bool {
 			return (e.Status == "sent" || e.Status == "in_progress") &&
-				!e.Expiry.IsZero() && e.Expiry.Before(w.ExpireBefore)
+				!e.Expiry.IsZero() && e.Expiry.Before(w.ExpireBefore) &&
+				// One with a signature being stored is left for the next pass.
+				!m.finishing(e.ID)
 		}, batch) {
 			e.Status = "expired"
 			// The version moves so an actor still holding the pre-expiry version

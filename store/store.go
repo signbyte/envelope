@@ -33,7 +33,29 @@ var (
 	// ErrSlotLimit is returned when an envelope already holds as many signer slots
 	// as this edition provides and another signer is added.
 	ErrSlotLimit = errors.New("envelope: signer slot limit reached")
+	// ErrFinishing is returned while a slot's signature is being stored (see
+	// ClaimSlotFinishing): the envelope is not closed then, and the same call
+	// succeeds once the claim is gone.
+	ErrFinishing = errors.New("envelope: a signature is being added")
 )
+
+// The reasons a claim of a slot's finishing is refused with.
+const (
+	ReasonCancelled  = "cancelled"
+	ReasonDeclined   = "declined"
+	ReasonExpired    = "expired"
+	ReasonSlotSigned = "slot_signed"
+	ReasonNotOpen    = "not_open"
+	ReasonBusy       = "busy"
+)
+
+// Finishing is the answer to a claim of a slot's finishing: granted until Until,
+// or refused for Reason.
+type Finishing struct {
+	Granted bool      `json:"granted"`
+	Reason  string    `json:"reason,omitempty"`
+	Until   time.Time `json:"until,omitempty"`
+}
 
 // SignerSlotsPerEnvelope is how many signer slots one envelope may hold.
 //
@@ -139,6 +161,11 @@ type Slot struct {
 	// signature, overriding the envelope's default return. Two people signing one
 	// document may have come from two different screens. Empty means the default applies.
 	ReturnURL string `json:"return_url,omitempty"`
+	// FinishingJob and FinishingUntil are the claim that this slot's signature is
+	// being stored (ClaimSlotFinishing). It is the services' own: no reading of an
+	// envelope answers it.
+	FinishingJob   string    `json:"-"`
+	FinishingUntil time.Time `json:"-"`
 }
 
 // EnvelopeView is the nested read of one envelope: the envelope plus its slots and
@@ -311,6 +338,17 @@ type Store interface {
 	// CreateEnvelope creates a draft envelope (envelope.create_envelope) and
 	// returns its assigned id, status, and version.
 	CreateEnvelope(ctx context.Context, in CreateEnvelopeInput) (*Created, error)
+	// ClaimSlotFinishing claims, for one signing job, the storing of a slot's
+	// signature (envelope.claim_slot_finishing). Not owner-scoped. Granted while the
+	// envelope is sent or in progress and not past its expiry, the slot is neither
+	// signed nor declined, and no other job holds it; the same job may claim again.
+	// While a claim lives the envelope is not cancelled, declined, expired or
+	// returned to draft. The claim ends by itself after ttlSeconds (0 takes the
+	// data layer's default of 300; at most 600).
+	ClaimSlotFinishing(ctx context.Context, envelopeID, slotID, jobID string, ttlSeconds int) (*Finishing, error)
+	// ReleaseSlotFinishing clears the claim when this job holds it
+	// (envelope.release_slot_finishing); anything else is left as it is.
+	ReleaseSlotFinishing(ctx context.Context, envelopeID, slotID, jobID string) error
 	// GetEnvelope reads one envelope plus its slots and document references
 	// (envelope.get_envelope). The owner may read it; a participant — a caller whose
 	// authenticated eIDAS serial (callerSerial) matches a slot's identity_ref on a

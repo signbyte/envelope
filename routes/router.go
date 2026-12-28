@@ -45,6 +45,8 @@ func Init(a *envelope.App) error {
 	v1.Post("/envelopes/{id}/slots/{slot}/signed", r.slotSigned)
 	v1.Post("/envelopes/{id}/slots/{slot}/decline", r.declineSlot)
 	v1.Post("/envelopes/{id}/slots/{slot}/name", r.captureSignerName)
+	v1.Post("/envelopes/{id}/slots/{slot}/finishing", r.claimFinishing)
+	v1.Delete("/envelopes/{id}/slots/{slot}/finishing", r.releaseFinishing)
 
 	return nil
 }

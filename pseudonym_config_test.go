@@ -53,6 +53,8 @@ func TestAPseudonymKeyFileThatGivesNothingStopsTheStart(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			startEnv(t)
+			// The file gives nothing on purpose: the start is not to wait for it.
+			t.Setenv("SECRET_FILE_WAIT", "0")
 			t.Setenv("AUDIT_SUBJECT_PSEUDONYM_KEY_FILE", path(t))
 
 			_, err := New(nil, "0.0.0-test")

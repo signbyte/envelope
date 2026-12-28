@@ -59,6 +59,8 @@ func mapCode(proc, code, msg string) error {
 		return ErrConflict
 	case strings.HasSuffix(code, ":duplicate"):
 		return ErrDuplicate
+	case strings.HasSuffix(code, ":finishing"):
+		return ErrFinishing
 	case strings.HasSuffix(code, ":slot_limit"):
 		return ErrSlotLimit
 	case strings.HasSuffix(code, ":invalid"):
@@ -478,4 +480,35 @@ func putInstant(body map[string]any, key string, val time.Time) {
 	if !val.IsZero() {
 		body[key] = val.UTC().Format(time.RFC3339Nano)
 	}
+}
+
+// ClaimSlotFinishing claims a slot's finishing via envelope.claim_slot_finishing.
+func (p *Postgres) ClaimSlotFinishing(ctx context.Context, envelopeID, slotID, jobID string, ttlSeconds int) (*Finishing, error) {
+	body := map[string]any{"envelope_id": envelopeID, "slot_id": slotID, "job_id": jobID}
+	if ttlSeconds != 0 {
+		body["ttl_seconds"] = ttlSeconds
+	}
+
+	data, err := p.call(ctx, "envelope.claim_slot_finishing", body)
+	if err != nil {
+		return nil, err
+	}
+
+	var out Finishing
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("store: claim_slot_finishing: decode: %w", err)
+	}
+
+	return &out, nil
+}
+
+// ReleaseSlotFinishing gives a claim back via envelope.release_slot_finishing.
+func (p *Postgres) ReleaseSlotFinishing(ctx context.Context, envelopeID, slotID, jobID string) error {
+	_, err := p.call(ctx, "envelope.release_slot_finishing", map[string]any{
+		"envelope_id": envelopeID,
+		"slot_id":     slotID,
+		"job_id":      jobID,
+	})
+
+	return err
 }
