@@ -179,6 +179,9 @@ func (r *addSlotRequest) Validate(ctx *azugo.Context) error {
 // record the signing job id on a slot when signing starts.
 type setSlotJobRequest struct {
 	JobID string `json:"jobId" validate:"required"`
+	// ConfirmedFiles names the files not signed by everybody that the signer
+	// confirmed for this job. Absent or empty when there was nothing to confirm.
+	ConfirmedFiles []string `json:"confirmedFiles" validate:"omitempty,max=1000,dive,required,max=1024"`
 }
 
 // Validate implements azugo.Validator.
@@ -263,6 +266,9 @@ type slotView struct {
 	SignerName   string `json:"signerName,omitempty"`
 	// ReturnURL is this signer's own return address, overriding origin.returnUrl.
 	ReturnURL string `json:"returnUrl,omitempty"`
+	// ConfirmedFiles names the files not signed by everybody that this signer
+	// confirmed before signing.
+	ConfirmedFiles []string `json:"confirmedFiles,omitempty"`
 }
 
 // docRefView is one attached document reference in a read response.
@@ -317,6 +323,8 @@ type signingTaskView struct {
 	SlotStatus string      `json:"slotStatus"`
 	SlotFlow   string      `json:"slotFlow,omitempty"`
 	YourTurn   bool        `json:"yourTurn"`
+	// ConfirmedFiles is the slot's, as in the envelope view.
+	ConfirmedFiles []string `json:"confirmedFiles,omitempty"`
 }
 
 // signingTasksResponse is the keyset-paged signer inbox.
@@ -373,6 +381,8 @@ func toEnvelopeView(v *store.EnvelopeView) *envelopeView {
 			SignedAt:     rfc3339(s.SignedAt),
 			SignerName:   s.SignerName,
 			ReturnURL:    s.ReturnURL,
+
+			ConfirmedFiles: s.ConfirmedFiles,
 		}
 	}
 	for i, d := range v.Documents {
@@ -424,6 +434,8 @@ func toSigningTasks(tasks []store.SigningTask) []signingTaskView {
 			SlotStatus: tk.Slot.Status,
 			SlotFlow:   tk.Slot.Flow,
 			YourTurn:   tk.YourTurn,
+
+			ConfirmedFiles: tk.Slot.ConfirmedFiles,
 		}
 	}
 

@@ -161,6 +161,9 @@ type Slot struct {
 	// signature, overriding the envelope's default return. Two people signing one
 	// document may have come from two different screens. Empty means the default applies.
 	ReturnURL string `json:"return_url,omitempty"`
+	// ConfirmedFiles names the files not signed by everybody that this signer
+	// confirmed for the slot's signing job. Empty when there was nothing to confirm.
+	ConfirmedFiles []string `json:"confirmed_files,omitempty"`
 	// FinishingJob and FinishingUntil are the claim that this slot's signature is
 	// being stored (ClaimSlotFinishing). It is the services' own: no reading of an
 	// envelope answers it.
@@ -399,7 +402,8 @@ type Store interface {
 	// slot; a participant (callerSerial matches the slot's identity_ref on a non-draft
 	// envelope) may set it only on their own. Returns ErrNotFound when the slot is
 	// absent, the caller is neither, or it is not signable. callerSerial "" means owner-only.
-	SetSlotJob(ctx context.Context, envelopeID, slotID, owner, callerSerial, jobID string) error
+	// confirmedFiles replaces what an earlier job left on the slot; none clears it.
+	SetSlotJob(ctx context.Context, envelopeID, slotID, owner, callerSerial, jobID string, confirmedFiles []string) error
 	// MarkSlotSigned records that a slot was finalized by the signing service and
 	// advances the envelope, rolling up to completed once every slot is signed
 	// (envelope.mark_slot_signed). NOT owner-scoped — the signing service, not the
