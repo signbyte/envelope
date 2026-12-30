@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -484,8 +485,11 @@ func (m *Memory) SlotEligible(_ context.Context, envelopeID, slotID, owner, call
 // SetSlotJob records the job id on a slot and advances the envelope on first
 // signing. The owner may set it on any slot; a participant may set it only on their
 // own (callerSerial match).
-func (m *Memory) SetSlotJob(_ context.Context, envelopeID, slotID, owner, callerSerial, jobID string) error {
+func (m *Memory) SetSlotJob(_ context.Context, envelopeID, slotID, owner, callerSerial, jobID string, confirmedFiles []string) error {
 	if envelopeID == "" || slotID == "" || owner == "" || jobID == "" {
+		return ErrInvalid
+	}
+	if len(confirmedFiles) > 1000 || slices.Contains(confirmedFiles, "") {
 		return ErrInvalid
 	}
 
@@ -506,6 +510,12 @@ func (m *Memory) SetSlotJob(_ context.Context, envelopeID, slotID, owner, caller
 
 	slot.JobID = jobID
 	slot.Status = "in_progress"
+	// Always written, so a new job never keeps an earlier job's answer. A new
+	// slice, so reads already handed out stay as they were.
+	slot.ConfirmedFiles = nil
+	for _, name := range confirmedFiles {
+		slot.ConfirmedFiles = append(slot.ConfirmedFiles, strings.Clone(name))
+	}
 	if e.Status == "sent" {
 		e.Status = "in_progress"
 		e.Version++

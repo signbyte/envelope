@@ -532,6 +532,7 @@ func (r *router) slotEligible(ctx *azugo.Context) {
 
 // setSlotJob — POST /api/v1/envelopes/{id}/slots/{slot}/job: record the signing
 // job id on a slot when signing starts, advancing the envelope on first signing.
+// The confirmed file names are kept with it and are not logged.
 func (r *router) setSlotJob(ctx *azugo.Context) {
 	if !r.requireScope(ctx, "transition") {
 		return
@@ -544,7 +545,7 @@ func (r *router) setSlotJob(ctx *azugo.Context) {
 		return
 	}
 
-	if err := r.Store().SetSlotJob(ctx, ctx.Params.String("id"), ctx.Params.String("slot"), ctx.User().ID(), callerSerial(ctx), req.JobID); err != nil {
+	if err := r.Store().SetSlotJob(ctx, ctx.Params.String("id"), ctx.Params.String("slot"), ctx.User().ID(), callerSerial(ctx), req.JobID, req.ConfirmedFiles); err != nil {
 		r.mapErr(ctx, err)
 
 		return

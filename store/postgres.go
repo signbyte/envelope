@@ -299,7 +299,7 @@ func (p *Postgres) SlotEligible(ctx context.Context, envelopeID, slotID, owner, 
 }
 
 // SetSlotJob records the job id on a slot via envelope.set_slot_job.
-func (p *Postgres) SetSlotJob(ctx context.Context, envelopeID, slotID, owner, callerSerial, jobID string) error {
+func (p *Postgres) SetSlotJob(ctx context.Context, envelopeID, slotID, owner, callerSerial, jobID string, confirmedFiles []string) error {
 	body := map[string]any{
 		"envelope_id": envelopeID,
 		"slot_id":     slotID,
@@ -307,6 +307,9 @@ func (p *Postgres) SetSlotJob(ctx context.Context, envelopeID, slotID, owner, ca
 		"job_id":      jobID,
 	}
 	putOpt(body, "caller_serial", callerSerial)
+	if len(confirmedFiles) > 0 {
+		body["confirmed_files"] = confirmedFiles
+	}
 
 	_, err := p.call(ctx, "envelope.set_slot_job", body)
 

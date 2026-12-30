@@ -333,8 +333,8 @@ func TestParticipantActsOnOwnSlotOnly(t *testing.T) {
 	qt.Assert(t, qt.ErrorIs(err, ErrNotFound))
 
 	// They can record their signing job on their own slot, not the owner's.
-	qt.Assert(t, qt.IsNil(m.SetSlotJob(ctx, envID, coSlot, "user-b", coSignerSerial, "job-co")))
-	qt.Assert(t, qt.ErrorIs(m.SetSlotJob(ctx, envID, ownerSlot, "user-b", coSignerSerial, "job-x"), ErrNotFound))
+	qt.Assert(t, qt.IsNil(m.SetSlotJob(ctx, envID, coSlot, "user-b", coSignerSerial, "job-co", nil)))
+	qt.Assert(t, qt.ErrorIs(m.SetSlotJob(ctx, envID, ownerSlot, "user-b", coSignerSerial, "job-x", nil), ErrNotFound))
 }
 
 // The signer inbox lists exactly the envelopes a co-signer is invited to (matched by
