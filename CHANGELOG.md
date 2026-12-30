@@ -15,6 +15,14 @@ runs the service or integrates against it.
   characters (`422` otherwise). The slot in the envelope view and in the signer inbox carries `confirmedFiles`, left out
   when there is none; a new signing job replaces it.
 
+### Changed
+
+- **Only access tokens typed `at+jwt` are taken**; any other type gets `401`. A signing key set that cannot be fetched
+  answers `503`, where it answered `401`. **Check** that your authorization server types its access tokens so.
+- **go-authbyte v0.58.0** (was v0.54.0), **go-gdpr-audit v1.6.0** and **go-sec-events v1.6.0** (both were v1.5.0),
+  **pgx v5.14.1** (was v5.13.0). An access record given while the service stops, or kept in
+  `ACCESS_AUDIT_OUTBOX_DIR` through a power cut, is no longer lost.
+
 ## v0.7.0
 
 **Deploy in this order: the database release of the same change, this service, the signing orchestrator, the web
