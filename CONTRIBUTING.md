@@ -47,16 +47,16 @@ weakens one is the change, not a side effect.
 
 The four that carry the most weight:
 
-- **Every transition goes through the compare-and-set.** A state change applies only if the
-  envelope version still matches what the caller read, then bumps it. A write that skips it can
-  lose a decline or double a completion under two concurrent actors — and the owner and the signing
-  callback genuinely are concurrent. New transitions use the same path; they do not get their own.
-- **Order is checked twice, on purpose.** A sequential slot is eligible only once every
-  lower-ordered slot is signed, at the eligibility precondition *and* again as slots sign. Keep both.
-  A single check is a race, not a simplification.
-- **The callback is idempotent.** A replayed slot-signed callback is a no-op success so the signing
-  service can retry safely. Anything that makes a replay do work needs to explain why it cannot
-  double a signature.
+- **Every transition is atomic.** The owner's send, cancel and reopen apply only if the envelope
+  version still matches what the service read, then bump it; the slot-driven changes lock the
+  envelope's row. A write that does neither can lose a decline or double a completion under two
+  concurrent actors — and the owner and the signing callback genuinely are concurrent.
+- **Order is answered in one place.** A sequential slot is eligible only once every lower-ordered
+  slot is signed, and the eligibility precondition says so. The job, finishing and signed routes do
+  not check it again today, so do not weaken the precondition or skip it before starting a signing.
+- **The callback is idempotent in slot and status.** A replayed slot-signed callback changes
+  neither and answers success, so the signing service can retry safely. It does publish its events
+  again. Anything that makes a replay write more needs to explain why it cannot double a signature.
 - **Owner and participant filtering is not optional, and 404 is the answer.** Reads and writes are
   scoped to the owner or to an invited signer matched on the authenticated identity claim — never a
   header. A miss returns 404 so absence and no-access are indistinguishable; a more helpful error is

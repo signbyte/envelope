@@ -1,9 +1,9 @@
 # Security policy
 
 This service is the durable record of **who must sign what, in what order, and where each slot
-stands**. It runs the envelope state machine, enforces signing order, decides who may see or act on
-an envelope, and applies every transition atomically under a compare-and-set on the envelope
-version. It holds no document bytes, no keys and no cryptographic evidence — only references.
+stands**. It runs the envelope state machine, answers whether a slot is eligible under the signing
+order, decides who may see or act on an envelope, and applies every transition atomically. It holds
+no document bytes, no keys and no cryptographic evidence — only references.
 
 So its failures are failures of **authority and order**: a person acting on an envelope that is not
 theirs, a slot signed before its turn, a transition lost or applied twice. Each of those ends in a
@@ -49,15 +49,17 @@ apart from one they may not see, since the difference is itself a disclosure. Th
 keyed on identity rather than ownership, which makes it the most interesting surface to probe.
 
 **Signing out of turn.** A sequential slot becomes eligible only once every lower-ordered slot is
-signed, checked at the eligibility precondition *and* re-checked as slots sign. Anything that opens
-a slot early, or that lets the order be reordered after sending, breaks the guarantee the whole
+signed. The eligibility precondition answers this; the job, finishing and signed routes do not check
+it again today, so the caller that starts a signing has to ask first. Anything that makes a slot
+eligible early, or that lets the order be reordered after sending, breaks the guarantee the whole
 workflow exists to provide.
 
-**A transition lost or doubled.** Every state change applies only if the envelope version still
-matches the one the caller read. A path that writes without the compare-and-set, or that retries in
-a way that applies a transition twice, can lose a decline or double a completion — and the
-slot-signed callback is deliberately idempotent so the signing service can retry safely. A callback
-that stops being idempotent is a real finding.
+**A transition lost or doubled.** The owner's send, cancel and reopen apply only if the envelope
+version still matches the one the service read; slot-driven changes lock the envelope's row. A path
+that writes with neither, or that retries in a way that applies a transition twice, can lose a
+decline or double a completion — and the slot-signed callback is deliberately idempotent in slot and
+status, so the signing service can retry safely (its lifecycle events are published again). A replay
+that changes a slot or a status is a real finding.
 
 **The signer-slot limit being exceeded.** The number of signer slots an envelope may carry is a
 named constant in the service, not a configuration value, and it is enforced in the data layer as
